@@ -9,7 +9,7 @@ object ModuleRuntime {
     const val UI_PKG = "com.android.providers.downloads.ui"
     const val PROVIDER_PKG = "com.android.providers.downloads"
     /** 模块自身包名（用于 createPackageContext 加载模块资源） */
-    const val MODULE_PKG = "com.dlmanager.enhance"
+    const val MODULE_PKG = "com.dlmanager.enhance.module"
 
     @Volatile
     lateinit var api: XposedInterface
