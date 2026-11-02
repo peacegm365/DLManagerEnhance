@@ -4,11 +4,11 @@ plugins {
 }
 
 android {
-    namespace = "com.dlmanager.enhance"
+    namespace = "com.dlmanager.enhance.module"
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "com.dlmanager.enhance"
+        applicationId = "com.dlmanager.enhance.module"
         minSdk = 26
         targetSdk = 37
         versionCode = 1
