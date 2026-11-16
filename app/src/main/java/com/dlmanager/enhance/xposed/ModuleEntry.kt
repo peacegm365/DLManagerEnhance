@@ -49,5 +49,14 @@ class ModuleEntry : XposedModule() {
                 Log.e(ModuleRuntime.TAG, "LocalNameHooks failed", t)
             }
         }
+
+        // provider 进程：把迅雷下载引擎换成 AB Download Manager
+        if (pkg == ModuleRuntime.PROVIDER_PKG) {
+            try {
+                com.dlmanager.enhance.abdm.XunleiHooks.install(this, cl)
+            } catch (t: Throwable) {
+                Log.e(ModuleRuntime.TAG, "XunleiHooks(ABDM) failed", t)
+            }
+        }
     }
 }
