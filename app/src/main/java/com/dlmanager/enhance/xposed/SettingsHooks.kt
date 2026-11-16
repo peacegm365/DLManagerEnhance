@@ -36,6 +36,13 @@ object SettingsHooks {
     private const val KEY_PREF_INFO_SHOW = "pref_info_flow_show"
     private const val KEY_PREF_INFO_WIFI = "pref_info_flow_only_wifi_load"
     private const val KEY_PREF_RANK = "pref_rank_show"
+    /** 原「下载引擎智能切换」开关的 key（setting_prefs.xml：double_engine_toggle） */
+    private const val KEY_DOUBLE_ENGINE = "double_engine_toggle"
+
+    private const val VALUE_ABDM = "abdm"
+    private const val VALUE_THUNDER = "thunder"
+    private val ENGINE_ENTRIES = arrayOf("迅雷下载引擎", "AB 下载器")
+    private val ENGINE_VALUES = arrayOf(VALUE_THUNDER, VALUE_ABDM)
     // 下载速度优化开关 key（pref_opt_*，动态创建的 SwitchPreference 用）
     private const val KEY_OPT_CONN_REUSE = "pref_opt_conn_reuse"
     private const val KEY_OPT_BIG_BUFFER = "pref_opt_big_buffer"
@@ -75,17 +82,24 @@ object SettingsHooks {
         if (fragment == null) return
         val findPref = findPrefMethod(cl)
 
-        // ① 「信息流设置」入口原位改名「模块设置」（保留跳转，内容改造成 ABDM 参数）
+        // ① 「信息流设置」入口 → 「模块设置」（无副标题；选迅雷引擎时隐藏）
+        refreshModuleEntry(fragment, cl)
+
+        // ② 原「下载引擎智能切换」开关 → 「下载引擎选择」下拉
         runCatching {
-            val infoFlow = findPref.invoke(fragment, KEY_INFO_FLOW)
-            if (infoFlow != null) {
-                infoFlow.javaClass.getMethod("setTitle", CharSequence::class.java)
-                    .invoke(infoFlow, "模块设置")
-                infoFlow.javaClass.getMethod("setSummary", CharSequence::class.java)
-                    .invoke(infoFlow, "AB 下载引擎 · 线程 / 并发 / 分段 / 限速")
-                Trace.log("renamed info_flow entry -> 模块设置")
+            val act = fragment.javaClass.getMethod("getActivity").invoke(fragment) as? Activity
+                ?: return@runCatching
+            val current = if (AbdmSettings.load().enabled) VALUE_ABDM else VALUE_THUNDER
+            replaceWithDropDown(
+                fragment, cl, act, KEY_DOUBLE_ENGINE,
+                "下载引擎选择",
+                ENGINE_ENTRIES, ENGINE_VALUES, current,
+            ) { picked ->
+                AbdmSettings.update { it.enabled = picked == VALUE_ABDM }
+                refreshModuleEntry(fragment, cl)
+                Trace.log("engine picked: $picked")
             }
-        }.onFailure { Trace.log("rename info_flow FAIL: $it") }
+        }.onFailure { Trace.log("engine selector FAIL: $it") }
 
         // ② 「新建下载存储目录」：弹对话框修改路径（用户要求）
         runCatching { hookDownloadPathEntry(fragment, cl, findPref) }
@@ -607,6 +621,25 @@ object SettingsHooks {
             api.hook(i).intercept { true }
             Trace.log("D0/c.i() forced true (bottom bar & two pages)")
         }.onFailure { Trace.log("D0/c.i() hook FAIL: $it") }
+    }
+
+    /** 「模块设置」入口：改名、清掉副标题，并按当前引擎选择决定是否显示 */
+    private fun refreshModuleEntry(fragment: Any?, cl: ClassLoader) {
+        if (fragment == null) return
+        runCatching {
+            val infoFlow = findPrefMethod(cl).invoke(fragment, KEY_INFO_FLOW) ?: return
+            infoFlow.javaClass.getMethod("setTitle", CharSequence::class.java)
+                .invoke(infoFlow, "模块设置")
+            // 不显示副标题
+            runCatching {
+                infoFlow.javaClass.getMethod("setSummary", CharSequence::class.java)
+                    .invoke(infoFlow, null)
+            }
+            val show = AbdmSettings.load().enabled
+            infoFlow.javaClass.getMethod("setVisible", Boolean::class.javaPrimitiveType)
+                .invoke(infoFlow, show)
+            Trace.log("module entry refreshed: visible=$show")
+        }.onFailure { Trace.log("refreshModuleEntry FAIL: $it") }
     }
 
     /** androidx.preference.h.o(CharSequence) = findPreference（RE 确认） */
