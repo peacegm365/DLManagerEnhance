@@ -1,6 +1,7 @@
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
+    id("org.jetbrains.kotlin.plugin.serialization")
 }
 
 android {
@@ -11,8 +12,8 @@ android {
         applicationId = "com.dlmanager.enhance.module"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
     }
 
     signingConfigs {
@@ -72,4 +73,17 @@ dependencies {
 
     // 现代 Xposed API（仅编译期）
     compileOnly("io.github.libxposed:api:102.0.0")
+
+    // ===== AB Download Manager 下载引擎（内嵌移植）=====
+    implementation("com.squareup.okhttp3:okhttp:5.5.0")
+    implementation("com.squareup.okio:okio:3.18.2")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-datetime:0.8.0")
+    implementation("io.arrow-kt:arrow-core:2.2.3")
+    implementation("io.arrow-kt:arrow-optics:2.2.3")
+    implementation("com.squareup.okhttp3:okhttp-coroutines:5.5.0")
+    implementation("co.touchlab:kermit:2.2.0")
+    implementation("io.lindstrom:m3u8-parser:0.29")
 }
