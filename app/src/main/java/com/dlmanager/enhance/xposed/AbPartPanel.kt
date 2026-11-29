@@ -81,12 +81,13 @@ class AbPartPanel(context: Context) : LinearLayout(context) {
             activity?.findViewById<TextView>(titleId)?.text = displayName
         }
         label.text = "线程：${b.getInt("active")} 活跃 / ${b.getInt("configured")} 设置 · ${starts.size} 分段"
-        bar.setParts(starts, ends, currents, statuses)
+        bar.setParts(starts, ends, currents, statuses, b.getBoolean("completed"))
     }
     private class PartBar(context: Context) : View(context) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private var starts = longArrayOf(); private var ends = longArrayOf(); private var currents = longArrayOf(); private var states = intArrayOf()
-        fun setParts(s: LongArray, e: LongArray, c: LongArray, t: IntArray) { starts=s; ends=e; currents=c; states=t; invalidate() }
+        private var completed = false
+        fun setParts(s: LongArray, e: LongArray, c: LongArray, t: IntArray, done: Boolean) { starts=s; ends=e; currents=c; states=t; completed=done; invalidate() }
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val radius = height / 2f
@@ -95,14 +96,19 @@ class AbPartPanel(context: Context) : LinearLayout(context) {
             canvas.save(); val path = android.graphics.Path().apply { addRoundRect(0f, 0f, width.toFloat(), height.toFloat(), radius, radius, android.graphics.Path.Direction.CW) }; canvas.clipPath(path)
             val lengths = starts.indices.map { i -> if (ends[i] >= starts[i]) (ends[i] - starts[i] + 1).toDouble() else 0.0 }
             val total = lengths.sum()
-            if (total > 0) {
-                var left = 0.0
+            if (completed) {
+                paint.color = Color.rgb(55, 148, 224)
+                canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
+            } else if (total > 0) {
+                var consumed = 0.0
                 for (i in starts.indices) {
-                    val space = width * lengths[i] / total
-                    val fraction = if (lengths[i] > 0) ((currents[i] - starts[i]) / lengths[i]).coerceIn(0.0, 1.0) else 0.0
+                    val left = kotlin.math.round(width * consumed / total).toFloat()
+                    consumed += lengths[i]
+                    val right = kotlin.math.round(width * consumed / total).toFloat()
+                    val fraction = if (states[i] == 3) 1.0 else if (lengths[i] > 0) ((currents[i] - starts[i]) / lengths[i]).coerceIn(0.0, 1.0) else 0.0
                     paint.color = when (states[i]) { 4 -> Color.rgb(210, 66, 66); 3 -> Color.rgb(55, 148, 224); 2 -> Color.rgb(77, 177, 100); 1 -> Color.rgb(229, 171, 52); else -> Color.argb(45, 55, 148, 224) }
-                    canvas.drawRect(left.toFloat(), 0f, (left + space * fraction).toFloat(), height.toFloat(), paint)
-                    left += space
+                    val filledRight = if (fraction >= 1.0) right else left + (right - left) * fraction.toFloat()
+                    canvas.drawRect(left, 0f, filledRight, height.toFloat(), paint)
                 }
             }
             canvas.restore()
