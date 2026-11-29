@@ -188,10 +188,12 @@ private fun showConfirmDialog(act: Activity, cl: ClassLoader, url: String) {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
         // 异步获取文件大小（HEAD 请求 Content-Length）
-        fetchFileSize(url) { size ->
+        fetchFileSize(url) { size, serverName ->
             act.runOnUiThread {
                 runCatching {
                     sizeView.text = if (size > 0) "大小: ${formatFileSize(size)}" else "大小: 未知"
+                    val editor = nameEdit as EditText
+                    if (serverName != null && editor.text.toString() == defaultName) editor.setText(serverName)
                 }
             }
         }
@@ -298,14 +300,16 @@ private fun showConfirmDialog(act: Activity, cl: ClassLoader, url: String) {
     }
     /** 从 URL 推断文件名（取 path 最后一段，去 query） */
     private fun fileNameFromUrl(url: String): String = runCatching {
+        val fromHeader = com.dlmanager.enhance.abdm.DownloadName.fromUrl(url)
         val path = android.net.Uri.parse(url).path ?: url
         val name = path.substringAfterLast('/').substringBefore('?')
-        name.ifBlank { "下载文件" }
+        fromHeader ?: name.ifBlank { "下载文件" }
     }.getOrDefault("下载文件")
     /** 异步获取文件大小（HTTP HEAD 请求 Content-Length），失败返回 -1 */
-    private fun fetchFileSize(url: String, onResult: (Long) -> Unit) {
+    private fun fetchFileSize(url: String, onResult: (Long, String?) -> Unit) {
         Thread {
             var size = -1L
+            var serverName: String? = null
             runCatching {
                 val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
                 conn.requestMethod = "HEAD"
@@ -314,9 +318,12 @@ private fun showConfirmDialog(act: Activity, cl: ClassLoader, url: String) {
                 conn.instanceFollowRedirects = true
                 conn.connect()
                 size = conn.contentLengthLong
+                val header = conn.getHeaderField("Content-Disposition")
+                val candidate = header?.let { ir.amirab.downloader.connection.response.headers.extractFileNameFromContentDisposition(it) }
+                serverName = candidate?.takeIf { it == java.io.File(it).name && ir.amirab.util.FileNameValidator.isValidFileName(it) }
                 conn.disconnect()
             }.onFailure { Trace.log("fetchFileSize FAIL: $it") }
-            onResult(size)
+            onResult(size, serverName)
         }.start()
     }
     /** 格式化文件大小（B/KB/MB/GB） */

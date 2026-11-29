@@ -23,6 +23,8 @@ object LocalNameHooks {
     fun install(api: XposedInterface, cl: ClassLoader) {
         runCatching { hookLocalFileNameRead(api, cl) }
             .onFailure { Trace.log("local name hook FAIL: $it") }
+        runCatching { hookDisplayName(api, cl) }
+            .onFailure { Trace.log("display name hook FAIL: $it") }
         Trace.log("LocalNameHooks installed (F0/p.d fallback)")
     }
 
@@ -39,6 +41,32 @@ object LocalNameHooks {
             fallback ?: orig
         }
         Trace.log("local name hook installed (F0/p.d)")
+    }
+
+    private fun hookDisplayName(api: XposedInterface, cl: ClassLoader) {
+        val cls = Class.forName("K0.b", false, cl)
+        val path = cls.getDeclaredField("i").apply { isAccessible = true }
+        val title = cls.getDeclaredField("c").apply { isAccessible = true }
+        val url = cls.getDeclaredField("o").apply { isAccessible = true }
+        val method = cls.getDeclaredMethod("g").apply { isAccessible = true }
+        api.hook(method).intercept { chain ->
+            val obj = chain.getThisObject()
+            val before = title.get(obj) as? String
+            val local = path.get(obj) as? String
+            val result = chain.proceed()
+            val after = title.get(obj) as? String
+            val source = url.get(obj) as? String
+            if (!after.isNullOrBlank() && com.dlmanager.enhance.abdm.DownloadName.isGenerated(after) && source != null) {
+                com.dlmanager.enhance.abdm.DownloadName.fromUrl(source)?.let { title.set(obj, it) }
+            }
+            if (after.isNullOrBlank()) {
+                val fallback = local?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+                    ?: before?.takeIf { it.isNotBlank() }
+                if (fallback != null) title.set(obj, fallback)
+            }
+            result
+        }
+        Trace.log("display name hook installed (K0/b.g)")
     }
 
     /** 从 cursor 的 hint 列取文件名（含 "/" 取最后一段，否则原值） */

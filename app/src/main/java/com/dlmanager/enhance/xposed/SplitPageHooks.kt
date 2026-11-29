@@ -72,11 +72,28 @@ object SplitPageHooks {
     fun install(api: XposedInterface, cl: ClassLoader) {
         runCatching { hookTitles(api, cl) }
             .onFailure { Trace.log("SplitPageHooks titles FAIL: $it") }
+        runCatching { hookXunleiIcon(api, cl) }
+            .onFailure { Trace.log("SplitPageHooks Xunlei icon FAIL: $it") }
         runCatching { hookPageSplit(api, cl) }
             .onFailure { Trace.log("SplitPageHooks split FAIL: $it") }
         runCatching { hookListTrimming(api, cl) }
             .onFailure { Trace.log("SplitPageHooks trimming FAIL: $it") }
         Trace.log("SplitPageHooks installed")
+    }
+
+    /** Hide only the host's Xunlei membership icon, not the engine or other toolbar actions. */
+    private fun hookXunleiIcon(api: XposedInterface, cl: ClassLoader) {
+        val cls = Class.forName(J0_H, false, cl)
+        val actionBar = Class.forName("miuix.appcompat.app.ActionBar", false, cl)
+        val method = cls.getDeclaredMethod("e0", actionBar).apply { isAccessible = true }
+        val icon = cls.getDeclaredField("n").apply { isAccessible = true }
+        api.hook(method).intercept { chain ->
+            val result = chain.proceed()
+            runCatching { (icon.get(chain.getThisObject()) as? android.view.View)?.visibility = android.view.View.GONE }
+                .onFailure { Trace.log("hide Xunlei icon FAIL: $it") }
+            result
+        }
+        Trace.log("Xunlei toolbar icon hook installed")
     }
 
     // ------------------------------------------------------------------

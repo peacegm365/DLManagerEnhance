@@ -36,12 +36,14 @@ object SettingsHooks {
     private const val KEY_PREF_INFO_SHOW = "pref_info_flow_show"
     private const val KEY_PREF_INFO_WIFI = "pref_info_flow_only_wifi_load"
     private const val KEY_PREF_RANK = "pref_rank_show"
-    /** 原「下载引擎智能切换」开关的 key（setting_prefs.xml：double_engine_toggle） */
+    /** 「使用迅雷下载引擎」开关的 key（原厂文案 xunlei_switch）；它就是引擎开关 */
+    private const val KEY_ENGINE_ITEM = "xunlei_usage_permission"
+    /** 旧版残留的「下载引擎智能切换」（存在就隐藏，避免重复） */
     private const val KEY_DOUBLE_ENGINE = "double_engine_toggle"
 
     private const val VALUE_ABDM = "abdm"
     private const val VALUE_THUNDER = "thunder"
-    private val ENGINE_ENTRIES = arrayOf("迅雷下载引擎", "AB 下载器")
+    private val ENGINE_ENTRIES = arrayOf("迅雷下载引擎", "AB下载引擎")
     private val ENGINE_VALUES = arrayOf(VALUE_THUNDER, VALUE_ABDM)
     // 下载速度优化开关 key（pref_opt_*，动态创建的 SwitchPreference 用）
     private const val KEY_OPT_CONN_REUSE = "pref_opt_conn_reuse"
@@ -54,6 +56,11 @@ object SettingsHooks {
         "com.android.providers.downloads.ui.activity.InfoFlowSettingActivity"
 
     fun install(api: XposedInterface, cl: ClassLoader) {
+        runCatching { Trace.setEnabled(AbdmSettings.load().debugLog) }
+            .onFailure { Trace.log("trace init FAIL: $it") }
+        Trace.log("MODULE BUILD=20261117-b31 SettingsHooks.install begin")
+        runCatching { hookModuleSwitchRows(api, cl) }
+            .onFailure { Trace.log("switch row hook FAIL", it) }
         runCatching { hookSettingsScreen(api, cl) }
             .onFailure { Trace.log("settings screen hook FAIL: $it") }
         runCatching { hookModuleSettingsPage(api, cl) }
@@ -61,6 +68,31 @@ object SettingsHooks {
         runCatching { killInfoFlowFeatures(api, cl) }
             .onFailure { Trace.log("infoflow kill FAIL: $it") }
         Trace.log("SettingsHooks installed")
+    }
+
+    private fun hookModuleSwitchRows(api: XposedInterface, cl: ClassLoader) {
+        val prefCls = Class.forName("androidx.preference.CheckBoxPreference", false, cl)
+        val holderCls = Class.forName("androidx.preference.m", false, cl)
+        val bind = prefCls.getDeclaredMethod("onBindViewHolder", holderCls).apply { isAccessible = true }
+        api.hook(bind).intercept { chain ->
+            val result = chain.proceed()
+            runCatching {
+                val pref = chain.getThisObject() ?: return@runCatching
+                val key = pref.javaClass.getMethod("getKey").invoke(pref) as? String
+                if (key != "pref_abdm_dynamic_part" && key != "pref_abdm_debug_log") return@runCatching
+                val holder = chain.getArg(0) ?: return@runCatching
+                val row = holder.javaClass.getField("itemView").get(holder) as? android.view.View ?: return@runCatching
+                val toggle = row.findViewById<android.view.View>(android.R.id.checkbox) ?: return@runCatching
+                row.setOnClickListener {
+                    val now = android.os.SystemClock.uptimeMillis()
+                    val x = toggle.width / 2f; val y = toggle.height / 2f
+                    val down = android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_DOWN, x, y, 0)
+                    val up = android.view.MotionEvent.obtain(now, now + 30, android.view.MotionEvent.ACTION_UP, x, y, 0)
+                    try { toggle.onTouchEvent(down); toggle.onTouchEvent(up) } finally { down.recycle(); up.recycle() }
+                }
+            }.onFailure { Trace.log("switch row bind failed", it) }
+            result
+        }
     }
 
     // ------------------------------------------------------------------
@@ -76,6 +108,14 @@ object SettingsHooks {
             r
         }
         Trace.log("settings screen hook installed (J0/j.z1)")
+        // The host calls Q1 again from onResume and otherwise overwrites our visibility.
+        val q1 = jCls.getDeclaredMethod("Q1").apply { isAccessible = true }
+        api.hook(q1).intercept { chain ->
+            val result = chain.proceed()
+            refreshModuleEntry(chain.getThisObject(), cl)
+            result
+        }
+        Trace.log("module entry visibility hook installed (J0/j.Q1)")
     }
 
     private fun setupScreen(fragment: Any?, cl: ClassLoader) {
@@ -90,20 +130,42 @@ object SettingsHooks {
             val act = fragment.javaClass.getMethod("getActivity").invoke(fragment) as? Activity
                 ?: return@runCatching
             val current = if (AbdmSettings.load().enabled) VALUE_ABDM else VALUE_THUNDER
-            replaceWithDropDown(
-                fragment, cl, act, KEY_DOUBLE_ENGINE,
+            replaceWithNativeEngineDropDown(
+                fragment, cl, KEY_ENGINE_ITEM,
                 "下载引擎选择",
                 ENGINE_ENTRIES, ENGINE_VALUES, current,
-            ) { picked ->
-                AbdmSettings.update { it.enabled = picked == VALUE_ABDM }
-                refreshModuleEntry(fragment, cl)
-                Trace.log("engine picked: $picked")
-            }
-        }.onFailure { Trace.log("engine selector FAIL: $it") }
+                onPick = { picked ->
+                    AbdmSettings.update { it.enabled = picked == VALUE_ABDM }
+                    refreshModuleEntry(fragment, cl)
+                    Trace.log("engine picked: $picked")
+                },
+            )
+            // 旧版「下载引擎智能切换」若存在则不显示，避免两个引擎项
+            runCatching {
+                findPref.invoke(fragment, KEY_DOUBLE_ENGINE)?.let { p2 ->
+                    p2.javaClass.getMethod("setVisible", Boolean::class.javaPrimitiveType)
+                        .invoke(p2, false)
+                }
+            }.onFailure { Trace.log("hide double_engine FAIL: $it") }
+        }.onFailure { android.util.Log.w("DLM-Settings", "engine selector FAIL", it) }
 
         // ② 「新建下载存储目录」：弹对话框修改路径（用户要求）
         runCatching { hookDownloadPathEntry(fragment, cl, findPref) }
             .onFailure { Trace.log("download_path entry hook FAIL: $it") }
+
+        // ③ 自动把已存在的下载路径同步给 provider 进程（否则 ABDM 会落到系统 Download）
+        runCatching {
+            val p = findPref.invoke(fragment, KEY_DOWNLOAD_PATH)
+            val sum = runCatching {
+                p?.javaClass?.getMethod("getSummary")?.invoke(p)?.toString()
+            }.getOrNull()
+            val cur = AbdmSettings.load().downloadDir
+            if (cur.isBlank() && !sum.isNullOrBlank() && sum.startsWith("/")) {
+                AbdmSettings.update { it.downloadDir = sum }
+                Trace.log("migrated download dir -> $sum")
+            }
+        }.onFailure { Trace.log("migrate download dir FAIL", it) }
+
     }
 
     private fun hookDownloadPathEntry(fragment: Any, cl: ClassLoader, findPref: Method) {
@@ -119,7 +181,7 @@ object SettingsHooks {
                         val current = runCatching {
                             pathPref.javaClass.getMethod("getSummary").invoke(pathPref)?.toString()
                         }.getOrNull()?.takeIf { it.startsWith("/") }
-                            ?: "/storage/sdcard0/Download/DLManager"
+                            ?: "/storage/emulated/0/Download/DLManager"
                         showPathEditDialog(act, cl, "新建下载存储目录", current) { path ->
                             saveDownloadPath(ctx, cl, path)
                             runCatching {
@@ -143,10 +205,23 @@ object SettingsHooks {
 
     /** 写原生偏好 `download_path`（`T0/D.n()` 读取的 key）——`D.g0` 写的是 `last_path`（不生效），不再调用 */
     fun saveDownloadPath(ctx: Context, cl: ClassLoader, path: String) {
+        // 归一化到真实可写路径（/storage/sdcard0 等别名 → /storage/emulated/0）
+        val normalized = when {
+            path == "/sdcard" -> "/storage/emulated/0"
+            path.startsWith("/sdcard/") -> "/storage/emulated/0/" + path.removePrefix("/sdcard/")
+            else -> path
+                .replace("/storage/sdcard0/", "/storage/emulated/0/")
+                .replace("/storage/self/primary/", "/storage/emulated/0/")
+                .replace("/mnt/sdcard/", "/storage/emulated/0/")
+        }
         runCatching {
             ctx.getSharedPreferences(ctx.packageName + "_preferences", Context.MODE_PRIVATE)
-                .edit().putString(KEY_DOWNLOAD_PATH, path).apply()
+                .edit().putString(KEY_DOWNLOAD_PATH, normalized).apply()
         }
+        // 同步到下载服务私有配置（通过 DownloadProvider 进程间接口）
+        runCatching { AbdmSettings.update { it.downloadDir = normalized } }
+            .onFailure { Trace.log("saveDownloadPath to abdm settings FAIL", it) }
+        Trace.log("download dir set: $normalized")
     }
 
     // ------------------------------------------------------------------
@@ -254,56 +329,111 @@ object SettingsHooks {
         }.getOrNull() ?: return
         val v = AbdmSettings.load()
 
-        // ① 引擎总开关（原位 CheckBoxPreference）
-        replaceWithCheckBox(
-            fragment, cl, KEY_PREF_INFO_SHOW,
-            "AB 下载引擎",
-            if (v.enabled) "已启用 · AB Download Manager（多线程 + 动态分段）"
-            else "已关闭 · 回退原生迅雷引擎",
-            v.enabled,
-        ) { on ->
-            AbdmSettings.update { it.enabled = on }
-            rebuildModuleSettings(fragment, cl)
-        }
+        // ① 原信息流总开关条目：引擎选择已移到主设置页，这里直接隐藏，避免重复
+        runCatching {
+            findPrefMethod(cl).invoke(fragment, KEY_PREF_INFO_SHOW)?.let { p ->
+                p.javaClass.getMethod("setVisible", Boolean::class.javaPrimitiveType)
+                    .invoke(p, false)
+            }
+        }.onFailure { Trace.log("hide info_show FAIL: $it") }
 
         // ② 下载线程数（原位 → miuix DropDownPreference，与原厂单选弹窗同款）
-        replaceWithDropDown(
-            fragment, cl, act, KEY_PREF_INFO_WIFI,
-            "下载线程数",
-            THREAD_ENTRIES, THREAD_VALUES, v.threads.toString(),
-        ) { s -> AbdmSettings.update { it.threads = s.toIntOrNull() ?: 8 } }
-
-        // ③ 最大并发下载数
-        replaceWithDropDown(
-            fragment, cl, act, KEY_PREF_RANK,
-            "最大并发下载数",
-            CONC_ENTRIES, CONC_VALUES, v.maxConcurrent.toString(),
-        ) { s -> AbdmSettings.update { it.maxConcurrent = s.toIntOrNull() ?: 3 } }
+        setupNumberItem(fragment, cl, KEY_PREF_INFO_WIFI, "下载线程数", v.threads.toLong(), 1, 256, "线程") { n -> AbdmSettings.update { it.threads = n.toInt() } }
+        setupNumberItem(fragment, cl, KEY_PREF_RANK, "最大并发下载数", v.maxConcurrent.toLong(), 0, Int.MAX_VALUE.toLong(), "个（0 为不限）") { n -> AbdmSettings.update { it.maxConcurrent = n.toInt() } }
 
         // ④ 动态分段（追加）
         addCheckBox(
             fragment, cl, "pref_abdm_dynamic_part", "动态分段",
-            "按剩余大小自动拆分 / 合并分段（ABDM PartSplitSupport）",
+            "按剩余大小自动拆分 / 合并分段",
             v.dynamicPart,
         ) { on -> AbdmSettings.update { it.dynamicPart = on } }
 
         // ⑤ 最小分段大小
-        addDropDown(
-            fragment, cl, "pref_abdm_min_part", "最小分段大小",
-            MINPART_ENTRIES, MINPART_VALUES, v.minPartKb.toString(),
-        ) { s -> AbdmSettings.update { it.minPartKb = s.toIntOrNull() ?: 512 } }
+        addNumberItem(fragment, cl, "pref_abdm_min_part", "最小分段大小", v.minPartKb.toLong(), 1, 2097152, "KiB") { n -> AbdmSettings.update { it.minPartKb = n.toInt() } }
+        addNumberItem(fragment, cl, "pref_abdm_speed_limit", "全局限速", v.speedLimitMbps, 0, Long.MAX_VALUE / (1024L * 1024), "MiB/s（0 为不限）") { n -> AbdmSettings.update { it.speedLimitMbps = n } }
+        addNumberItem(fragment, cl, "pref_abdm_retry", "失败重试次数", v.retry.toLong(), 0, 1024, "次") { n -> AbdmSettings.update { it.retry = n.toInt() } }
 
-        // ⑥ 全局限速
-        addDropDown(
-            fragment, cl, "pref_abdm_speed_limit", "全局限速",
-            SPEED_ENTRIES, SPEED_VALUES, v.speedLimitMbps.toString(),
-        ) { s -> AbdmSettings.update { it.speedLimitMbps = s.toLongOrNull() ?: 0L } }
+        // ⑧ 调试日志开关（默认开）
+        addCheckBox(
+            fragment, cl, "pref_abdm_debug_log", "调试日志",
+            "写入新建下载存储目录下的 dlmanager_enhance.log",
+            v.debugLog,
+        ) { on ->
+            Trace.setEnabled(on)
+            AbdmSettings.update { it.debugLog = on }
+        }
+    }
 
-        // ⑦ 失败重试次数
-        addDropDown(
-            fragment, cl, "pref_abdm_retry", "失败重试次数",
-            RETRY_ENTRIES, RETRY_VALUES, v.retry.toString(),
-        ) { s -> AbdmSettings.update { it.retry = s.toIntOrNull() ?: 3 } }
+    private fun setupNumberItem(fragment: Any, cl: ClassLoader, key: String, title: String, current: Long, min: Long, max: Long, unit: String, save: (Long) -> Unit) {
+        runCatching {
+            val pref = findPrefMethod(cl).invoke(fragment, key) ?: return
+            bindNumberItem(pref, fragment, cl, title, current, min, max, unit, save)
+        }.onFailure { Trace.log("number preference failed: $key", it) }
+    }
+
+    private fun addNumberItem(fragment: Any, cl: ClassLoader, key: String, title: String, current: Long, min: Long, max: Long, unit: String, save: (Long) -> Unit) {
+        runCatching {
+            val find = findPrefMethod(cl)
+            val anchor = find.invoke(fragment, KEY_PREF_INFO_SHOW) ?: return
+            val prefClass = Class.forName("androidx.preference.Preference", false, cl)
+            val parent = anchor.javaClass.getMethod("getParent").invoke(anchor) ?: return
+            val existing = find.invoke(fragment, key)
+            val pref = existing ?: prefClass.getConstructor(Context::class.java).newInstance(anchor.javaClass.getMethod("getContext").invoke(anchor)).also {
+                it.javaClass.getMethod("setKey", String::class.java).invoke(it, key)
+                it.javaClass.getMethod("setPersistent", Boolean::class.javaPrimitiveType).invoke(it, false)
+                parent.javaClass.getMethod("b", prefClass).invoke(parent, it)
+            }
+            bindNumberItem(pref, fragment, cl, title, current, min, max, unit, save)
+        }.onFailure { Trace.log("add number preference failed: $key", it) }
+    }
+
+    private fun bindNumberItem(pref: Any, fragment: Any, cl: ClassLoader, title: String, current: Long, min: Long, max: Long, unit: String, save: (Long) -> Unit) {
+        runCatching { pref.javaClass.getMethod("setWidgetLayoutResource", Int::class.javaPrimitiveType).invoke(pref, 0) }
+        runCatching { pref.javaClass.getMethod("setPersistent", Boolean::class.javaPrimitiveType).invoke(pref, false) }
+        pref.javaClass.getMethod("setTitle", CharSequence::class.java).invoke(pref, title)
+        val value = longArrayOf(current)
+        fun summary() = pref.javaClass.getMethod("setSummary", CharSequence::class.java).invoke(pref, "${value[0]} $unit")
+        summary()
+        val listenerCls = Class.forName("androidx.preference.Preference\$e", false, cl)
+        val listener = Proxy.newProxyInstance(cl, arrayOf(listenerCls)) { proxy, method, args ->
+            when (method.name) {
+                "j" -> {
+                    val act = fragment.javaClass.getMethod("getActivity").invoke(fragment) as? Activity
+                    if (act != null) {
+                        val input = EditText(act).apply { inputType = InputType.TYPE_CLASS_NUMBER; setText(value[0].toString()); selectAll() }
+                        val container = android.widget.FrameLayout(act).apply {
+                            val p = (24 * resources.displayMetrics.density).toInt()
+                            setPadding(p, 0, p, 0); addView(input)
+                        }
+                        val builderClass = Class.forName("miuix.appcompat.app.AlertDialog\$Builder", false, cl)
+                        val builder = builderClass.getConstructor(Context::class.java).newInstance(act)
+                        val clickClass = DialogInterface.OnClickListener::class.java
+                        builderClass.getMethod("setTitle", CharSequence::class.java).invoke(builder, title)
+                        builderClass.getMethod("setMessage", CharSequence::class.java).invoke(builder, "范围：$min～$max $unit")
+                        builderClass.getMethod("setView", android.view.View::class.java).invoke(builder, container)
+                        builderClass.getMethod("setNegativeButton", CharSequence::class.java, clickClass).invoke(builder, "取消", null)
+                        builderClass.getMethod("setPositiveButton", CharSequence::class.java, clickClass).invoke(builder, "确定", null)
+                        val dialog = builderClass.getMethod("create").invoke(builder) as android.app.Dialog
+                        dialog.setOnShowListener {
+                            val button = dialog.javaClass.getMethod("getButton", Int::class.javaPrimitiveType).invoke(dialog, -1) as android.widget.Button
+                            button.setOnClickListener {
+                                val n = input.text.toString().toLongOrNull()
+                                if (n == null || n !in min..max) input.error = "请输入 $min～$max"
+                                else runCatching { save(n); value[0] = n; summary(); dialog.dismiss() }
+                                    .onFailure { input.error = "保存失败"; Trace.log("save number failed: $title", it) }
+                            }
+                        }
+                        dialog.show()
+                    }
+                    true
+                }
+                "equals" -> proxy === args?.getOrNull(0)
+                "hashCode" -> System.identityHashCode(proxy)
+                "toString" -> "DLMNumberListener"
+                else -> null
+            }
+        }
+        pref.javaClass.getMethod("setOnPreferenceClickListener", listenerCls).invoke(pref, listener)
     }
 
     // ---- 追加型条目：原生 CheckBoxPreference / miuix DropDownPreference ----
@@ -334,7 +464,10 @@ object SettingsHooks {
             }
 
             val ctx = anchor.javaClass.getMethod("getContext").invoke(anchor)
-            val cb = cbCls.getConstructor(Context::class.java).newInstance(ctx)
+            val cb = newPreferenceInstance(cbCls, ctx) ?: run {
+                Trace.log("addCheckBox: no usable constructor for ${cbCls.name}")
+                return@runCatching
+            }
             cb.javaClass.getMethod("setTitle", CharSequence::class.java).invoke(cb, title)
             cb.javaClass.getMethod("setSummary", CharSequence::class.java).invoke(cb, summary)
             cb.javaClass.getMethod("setKey", String::class.java).invoke(cb, key)
@@ -376,16 +509,32 @@ object SettingsHooks {
             // 幂等：已追加过则只同步当前值
             val exists = runCatching { findPref.invoke(fragment, key) }.getOrNull()
             if (exists != null && ddCls.isInstance(exists)) {
-                runCatching { ddCls.getMethod("r", String::class.java).invoke(exists, currentValue) }
+                runCatching { setDropDownValue(exists, ddCls, displayOf(entries, entryValues, currentValue)) }
                 return@runCatching
             }
 
             val ctx = anchor.javaClass.getMethod("getContext").invoke(anchor)
             val dd = ddCls.getConstructor(Context::class.java).newInstance(ctx)
+
+            // 关键：DropDownPreference 的 onBindViewHolder 会 findViewById(@id/spinner) 并直接使用，
+            // 若没指定 widget 布局拿到 null 就会 NPE → 必须显式给它原厂 spinner widget 布局
+            runCatching {
+                if (ctx is Context) {
+                    val id = ctx.resources.getIdentifier(
+                        "miuix_preference_widget_spinner", "layout", ctx.packageName
+                    )
+                    Trace.log("spinner widget layout id=$id")
+                    if (id != 0) {
+                        dd.javaClass.getMethod(
+                            "setWidgetLayoutResource", Int::class.javaPrimitiveType
+                        ).invoke(dd, id)
+                    }
+                }
+            }.onFailure { Trace.log("setWidgetLayoutResource FAIL", it) }
+
             dd.javaClass.getMethod("setTitle", CharSequence::class.java).invoke(dd, title)
             ddCls.getMethod("p", Array<CharSequence>::class.java).invoke(dd, entries as Array<CharSequence>)
-            ddCls.getMethod("q", Array<CharSequence>::class.java).invoke(dd, entryValues as Array<CharSequence>)
-            ddCls.getMethod("r", String::class.java).invoke(dd, currentValue)
+            setDropDownValue(dd, ddCls, displayOf(entries, entryValues, currentValue))
             runCatching { dd.javaClass.getMethod("setKey", String::class.java).invoke(dd, key) }
             runCatching {
                 dd.javaClass.getMethod("setPersistent", Boolean::class.javaPrimitiveType).invoke(dd, false)
@@ -396,7 +545,7 @@ object SettingsHooks {
                 if (method.returnType == Boolean::class.javaPrimitiveType && args != null && args.size == 2) {
                     val newValue = args[1]?.toString()
                     if (newValue != null) {
-                        runCatching { onPick(newValue) }
+                        runCatching { onPick(valueOf(entries, entryValues, newValue)) }
                         true
                     } else true
                 } else if (method.returnType == Boolean::class.javaPrimitiveType) false
@@ -407,7 +556,183 @@ object SettingsHooks {
             parent.javaClass.getMethod("b", Class.forName("androidx.preference.Preference", false, cl))
                 .invoke(parent, dd)
             Trace.log("addDropDown ok [$key] entries=${entries.size}")
-        }.onFailure { Trace.log("addDropDown FAIL [$key]: $it") }
+        }.onFailure { android.util.Log.w("DLM-Settings", "addDropDown FAIL [$key]", it) }
+    }
+
+
+    // ---- 多选项条目：原生条目 + 点击弹 miuix 单选列表（与「数据网络下载限制」同款交互）----
+
+    /** 使用宿主“数据网络下载限制”的实际控件和 p/q/r 设置流程。 */
+    private fun replaceWithNativeEngineDropDown(
+        fragment: Any,
+        cl: ClassLoader,
+        key: String,
+        title: String,
+        entries: Array<String>,
+        values: Array<String>,
+        currentValue: String,
+        onPick: (String) -> Unit,
+    ) {
+        runCatching {
+            val findPref = findPrefMethod(cl)
+            val old = findPref.invoke(fragment, key) ?: return@runCatching
+            val prefCls = Class.forName("androidx.preference.Preference", false, cl)
+            val dropdownCls = Class.forName("xunleix.preference.DropDownPreference", false, cl)
+            if (dropdownCls.isInstance(old)) {
+                dropdownCls.getMethod("r", String::class.java).invoke(old, currentValue)
+                return@runCatching
+            }
+            val parent = old.javaClass.getMethod("getParent").invoke(old) ?: return@runCatching
+            val ctx = old.javaClass.getMethod("getContext").invoke(old) as Context
+            val widget = ctx.resources.getIdentifier("miuix_preference_widget_spinner", "layout", ctx.packageName)
+            check(widget != 0) { "native spinner widget layout not found" }
+            val dd = dropdownCls.getConstructor(Context::class.java).newInstance(ctx)
+            dd.javaClass.getMethod("setWidgetLayoutResource", Int::class.javaPrimitiveType).invoke(dd, widget)
+            dd.javaClass.getMethod("setPersistent", Boolean::class.javaPrimitiveType).invoke(dd, false)
+            dd.javaClass.getMethod("setTitle", CharSequence::class.java).invoke(dd, title)
+            dd.javaClass.getMethod("setKey", String::class.java).invoke(dd, key)
+            val order = old.javaClass.getMethod("getOrder").invoke(old) as Int
+            dd.javaClass.getMethod("setOrder", Int::class.javaPrimitiveType).invoke(dd, order)
+            dropdownCls.getMethod("p", Array<CharSequence>::class.java).invoke(dd, entries as Any)
+            dropdownCls.getMethod("q", Array<CharSequence>::class.java).invoke(dd, values as Any)
+            dropdownCls.getMethod("r", String::class.java).invoke(dd, currentValue)
+            val changeCls = Class.forName("androidx.preference.Preference\$d", false, cl)
+            val change = Proxy.newProxyInstance(cl, arrayOf(changeCls)) { _, method, args ->
+                if (method.returnType == Boolean::class.javaPrimitiveType) {
+                    val picked = args?.getOrNull(1)?.toString()
+                    if (picked != null && picked in values) {
+                        onPick(picked)
+                        true
+                    } else false
+                } else null
+            }
+            dd.javaClass.getMethod("setOnPreferenceChangeListener", changeCls).invoke(dd, change)
+            // 避免同 key 冲突；添加失败时恢复原条目。
+            parent.javaClass.getMethod("k", prefCls).invoke(parent, old)
+            try {
+                parent.javaClass.getMethod("b", prefCls).invoke(parent, dd)
+            } catch (error: Throwable) {
+                runCatching { parent.javaClass.getMethod("b", prefCls).invoke(parent, old) }
+                throw error
+            }
+            Trace.log("native engine dropdown installed")
+        }.onFailure { Trace.log("native engine dropdown failed", it) }
+    }
+
+    /** 把已存在的条目改造成多选项（CheckBox 会隐藏勾选框，不再像开关） */
+    private fun setupChoiceItem(
+        fragment: Any,
+        cl: ClassLoader,
+        key: String,
+        title: String,
+        entries: Array<String>,
+        values: Array<String>,
+        currentValue: String,
+        onPick: (String) -> Unit,
+    ) {
+        runCatching {
+            val p = findPrefMethod(cl).invoke(fragment, key) ?: return@runCatching
+            Trace.log("setupChoiceItem found [$key] cls=${p.javaClass.name}")
+            applyChoice(p, fragment, cl, title, entries, values, currentValue, onPick)
+        }.onFailure { Trace.log("setupChoiceItem FAIL [$key]", it) }
+    }
+
+    /** 追加一个新的多选项条目 */
+    private fun addChoiceItem(
+        fragment: Any,
+        cl: ClassLoader,
+        key: String,
+        title: String,
+        entries: Array<String>,
+        values: Array<String>,
+        currentValue: String,
+        onPick: (String) -> Unit,
+    ) {
+        runCatching {
+            val findPref = findPrefMethod(cl)
+            val anchor = findPref.invoke(fragment, KEY_PREF_INFO_SHOW) ?: return@runCatching
+            val parent = anchor.javaClass.getMethod("getParent").invoke(anchor) ?: return@runCatching
+
+            val exists = runCatching { findPref.invoke(fragment, key) }.getOrNull()
+            if (exists != null) {
+                applyChoice(exists, fragment, cl, title, entries, values, currentValue, onPick)
+                return@runCatching
+            }
+
+            val prefCls = Class.forName("androidx.preference.Preference", false, cl)
+            val ctx = anchor.javaClass.getMethod("getContext").invoke(anchor)
+            val p = prefCls.getConstructor(Context::class.java).newInstance(ctx)
+            p.javaClass.getMethod("setKey", String::class.java).invoke(p, key)
+            runCatching {
+                p.javaClass.getMethod("setPersistent", Boolean::class.javaPrimitiveType).invoke(p, false)
+            }
+            applyChoice(p, fragment, cl, title, entries, values, currentValue, onPick)
+            parent.javaClass.getMethod("b", prefCls).invoke(parent, p)
+            Trace.log("addChoiceItem ok [$key]")
+        }.onFailure { Trace.log("addChoiceItem FAIL [$key]", it) }
+    }
+
+    /** 公共：隐藏勾选框 + 设标题/summary + 点击弹单选列表 */
+    private fun applyChoice(
+        pref: Any,
+        fragment: Any,
+        cl: ClassLoader,
+        title: String,
+        entries: Array<String>,
+        values: Array<String>,
+        currentValue: String,
+        onPick: (String) -> Unit,
+        disabledIndices: Set<Int> = emptySet(),
+    ) {
+        runCatching {
+            // 隐藏勾选框 / switch（非 CheckBoxPreference 时 setChecked 会抛，忽略）
+            runCatching {
+                pref.javaClass.getMethod("setWidgetLayoutResource", Int::class.javaPrimitiveType)
+                    .invoke(pref, 0)
+            }
+            runCatching {
+                pref.javaClass.getMethod("setPersistent", Boolean::class.javaPrimitiveType)
+                    .invoke(pref, false)
+            }
+            runCatching {
+                pref.javaClass.getMethod("setChecked", Boolean::class.javaPrimitiveType).invoke(pref, false)
+            }
+
+            pref.javaClass.getMethod("setTitle", CharSequence::class.java).invoke(pref, title)
+            val display = displayOf(entries, values, currentValue)
+            // 用可变 holder 跟踪当前选中索引：点选后立即更新，下次打开弹窗高亮才正确
+            val checkedIdx = intArrayOf(entries.indexOf(display))
+            pref.javaClass.getMethod("setSummary", CharSequence::class.java).invoke(pref, display)
+
+            val listenerCls = Class.forName("androidx.preference.Preference\$e", false, cl)
+            val listener = Proxy.newProxyInstance(cl, arrayOf(listenerCls)) { proxy, method, args ->
+                when (method.name) {
+                    "j" -> {
+                        runCatching {
+                            val act = fragment.javaClass.getMethod("getActivity").invoke(fragment) as? Activity
+                                ?: return@runCatching
+                            showChoiceDialog(act, cl, title, entries, checkedIdx[0], disabledIndices) { which ->
+                                checkedIdx[0] = which
+                                val picked = values.getOrElse(which) { entries[which] }
+                                Trace.log("choice picked [$title] -> $picked (idx=$which)")
+                                onPick(picked)
+                                runCatching {
+                                    pref.javaClass.getMethod("setSummary", CharSequence::class.java)
+                                        .invoke(pref, entries[which])
+                                }
+                            }
+                        }.onFailure { Trace.log("choice dialog FAIL [$title]", it) }
+                        true
+                    }
+                    "equals" -> proxy === args?.get(0)
+                    "hashCode" -> System.identityHashCode(proxy)
+                    "toString" -> "DLMChoiceListener"
+                    else -> null
+                }
+            }
+            pref.javaClass.getMethod("setOnPreferenceClickListener", listenerCls).invoke(pref, listener)
+            Trace.log("applyChoice ok [$title] display=$display")
+        }.onFailure { Trace.log("applyChoice FAIL [$title]", it) }
     }
 
     // ---- 选项表 ----
@@ -451,7 +776,7 @@ object SettingsHooks {
             val ddCls = Class.forName("miuix.preference.DropDownPreference", false, cl)
             if (ddCls.isInstance(old)) {
                 runCatching {
-                    ddCls.getMethod("r", String::class.java).invoke(old, currentValue)
+                    setDropDownValue(old, ddCls, displayOf(entries, entryValues, currentValue))
                 }
                 return@runCatching
             }
@@ -467,11 +792,11 @@ object SettingsHooks {
             val ctx = old.javaClass.getMethod("getContext").invoke(old)
             val dd = ddCls.getConstructor(Context::class.java).newInstance(ctx)
 
-            // 3. 设置标题/entries/entryValues/value（混淆方法名 p/q/r，RE 确认对应 setEntries/setEntryValues/setValue）
+            // 3. 标题 + 选项（miuix 只有 p(entries)：它同时把 entryValues 设为 entries，显示文本即值；
+            //    当前值存在私有字段 c）
             dd.javaClass.getMethod("setTitle", CharSequence::class.java).invoke(dd, title)
             ddCls.getMethod("p", Array<CharSequence>::class.java).invoke(dd, entries as Array<CharSequence>)
-            ddCls.getMethod("q", Array<CharSequence>::class.java).invoke(dd, entryValues as Array<CharSequence>)
-            ddCls.getMethod("r", String::class.java).invoke(dd, currentValue)
+            setDropDownValue(dd, ddCls, displayOf(entries, entryValues, currentValue))
             // key 需与旧的保持一致（避免 findPreference 逻辑断裂），但 DropDownPreference 是持久化的，
             // 持久化 key 会写进原生 SharedPreferences——无妨，我们真正的值来源是 ModuleSettings，
             // 所以额外设 persistent=false 避免污染原生偏好（值同步走 listener）。
@@ -495,7 +820,8 @@ object SettingsHooks {
                 if (method.returnType == Boolean::class.javaPrimitiveType && args != null && args.size == 2) {
                     val newValue = args[1]?.toString()
                     if (newValue != null) {
-                        runCatching { onPick(newValue) }
+                        // miuix 回传的是显示文本，转回 value
+                        runCatching { onPick(valueOf(entries, entryValues, newValue)) }
                         true
                     } else true
                 } else if (method.returnType == Boolean::class.javaPrimitiveType) false
@@ -508,7 +834,7 @@ object SettingsHooks {
             addMethod.invoke(parent, dd)
 
             Trace.log("DropDownPreference replaced [$key] entries=${entries.size}")
-        }.onFailure { Trace.log("replaceWithDropDown FAIL [$key]: $it") }
+        }.onFailure { android.util.Log.w("DLM-Settings", "replaceWithDropDown FAIL [$key]", it) }
     }
 
     /** miuix 原生单选对话框（checked：当前值在列表中的下标，-1 表示不高亮） */
@@ -518,6 +844,7 @@ object SettingsHooks {
         title: String,
         options: Array<String>,
         checked: Int = -1,
+        disabledIndices: Set<Int> = emptySet(),
         onPick: (Int) -> Unit,
     ) {
         val builderCls = Class.forName("miuix.appcompat.app.AlertDialog\$Builder", false, cl)
@@ -526,8 +853,13 @@ object SettingsHooks {
         val listener = Proxy.newProxyInstance(cl, arrayOf(listenerCls)) { _, method, args ->
             if (method.name == "onClick" && args != null) {
                 val which = args[1] as Int
-                runCatching { onPick(which) }
-                runCatching { (args[0] as? DialogInterface)?.dismiss() }
+                if (which in disabledIndices) {
+                    // 禁用的选项：不回调、不关弹窗（置灰 + 不可点）
+                    Trace.log("choice disabled [$title] idx=$which ignored")
+                } else {
+                    runCatching { onPick(which) }
+                    runCatching { (args[0] as? DialogInterface)?.dismiss() }
+                }
             }
             null
         }
@@ -639,7 +971,122 @@ object SettingsHooks {
             infoFlow.javaClass.getMethod("setVisible", Boolean::class.javaPrimitiveType)
                 .invoke(infoFlow, show)
             Trace.log("module entry refreshed: visible=$show")
-        }.onFailure { Trace.log("refreshModuleEntry FAIL: $it") }
+        }.onFailure { android.util.Log.w("DLM-Settings", "refreshModuleEntry FAIL", it) }
+    }
+
+    /** 宿主里的 Preference 子类构造器可能缺 (Context)，逐个尝试 */
+    private fun newPreferenceInstance(cls: Class<*>, ctx: Any?): Any? {
+        val ordered = cls.constructors.sortedBy { it.parameterTypes.size }
+        for (c in ordered) {
+            if (c.parameterTypes.isEmpty()) continue
+            val args = c.parameterTypes.mapIndexed { i, t ->
+                when {
+                    i == 0 -> ctx
+                    t == android.util.AttributeSet::class.java -> null
+                    t == Int::class.javaPrimitiveType -> 0
+                    else -> null
+                }
+            }.toTypedArray()
+            runCatching { return c.newInstance(*args) }
+        }
+        return null
+    }
+
+    /** 把当前页面所有 Preference 的 key/标题/类型写进日志，便于定位真实 key */
+    private fun dumpPreferences(fragment: Any, tagText: String = "") {
+        runCatching {
+            val screen = fragment.javaClass.getMethod("getPreferenceScreen").invoke(fragment)
+                ?: return@runCatching
+            val count = screen.javaClass.getMethod("e").invoke(screen) as Int
+            Trace.log("---- dump prefs $tagText count=$count ----")
+            for (i in 0 until count) {
+                val p = screen.javaClass.getMethod("g", Int::class.javaPrimitiveType).invoke(screen, i)
+                    ?: continue
+                val key = runCatching { p.javaClass.getMethod("getKey").invoke(p) }.getOrNull()
+                val title = runCatching { p.javaClass.getMethod("getTitle").invoke(p) }.getOrNull()
+                val summary = runCatching { p.javaClass.getMethod("getSummary").invoke(p) }.getOrNull()
+                Trace.log("pref[$i] cls=${p.javaClass.simpleName} key=$key title=$title summary=$summary")
+            }
+        }.onFailure { Trace.log("dumpPreferences FAIL", it) }
+    }
+
+    /**
+     * 用【原厂同款】`xunleix.preference.DropDownPreference`（即「数据网络下载限制」那个控件）
+     * 整体替换指定条目：右侧显示当前值 + 上下箭头，点开是 miuix 单选列表。
+     */
+    /**
+     * 把指定条目改造成多选项（稳定实现）。
+     *
+     * 注意：宿主里的 `miuix.preference.DropDownPreference.onBindViewHolder` 拿到空 spinner 时
+     * 不做判空直接调用方法，动态创建会 NPE 闪退，因此这里用普通 Preference + 点击弹 miuix 单选列表，
+     * 当前值显示在副标题上。
+     */
+    private fun replaceWithRealDropDown(
+        fragment: Any,
+        cl: ClassLoader,
+        key: String,
+        title: String,
+        entries: Array<String>,
+        values: Array<String>,
+        currentValue: String,
+        onPick: (String) -> Unit,
+        disabledIndices: Set<Int> = emptySet(),
+    ) {
+        runCatching {
+            val findPref = findPrefMethod(cl)
+            val old = findPref.invoke(fragment, key) ?: return@runCatching
+            val parent = old.javaClass.getMethod("getParent").invoke(old) ?: return@runCatching
+            val prefCls = Class.forName("androidx.preference.Preference", false, cl)
+
+            // 幂等：已经是普通条目（非 CheckBox）则只刷新
+            if (!Class.forName("androidx.preference.CheckBoxPreference", false, cl).isInstance(old)) {
+                applyChoice(old, fragment, cl, title, entries, values, currentValue, onPick, disabledIndices)
+                return@runCatching
+            }
+
+            val ctx = old.javaClass.getMethod("getContext").invoke(old)
+            val order = runCatching { old.javaClass.getMethod("getOrder").invoke(old) as Int }
+                .getOrDefault(0)
+            val realKey = runCatching { old.javaClass.getMethod("getKey").invoke(old) as? String }
+                .getOrNull() ?: key
+
+            val p = newPreferenceInstance(prefCls, ctx) ?: return@runCatching
+            p.javaClass.getMethod("setKey", String::class.java).invoke(p, realKey)
+            runCatching {
+                p.javaClass.getMethod("setPersistent", Boolean::class.javaPrimitiveType).invoke(p, false)
+            }
+            runCatching {
+                p.javaClass.getMethod("setOrder", Int::class.javaPrimitiveType).invoke(p, order)
+            }
+            applyChoice(p, fragment, cl, title, entries, values, currentValue, onPick, disabledIndices)
+
+            // 先加入新条目，成功后再移除旧 CheckBox（它的原生 change 监听会弹确认框）
+            parent.javaClass.getMethod("b", prefCls).invoke(parent, p)
+            runCatching {
+                parent.javaClass.getMethod("k", prefCls).invoke(parent, old)
+                Trace.log("old pref removed [$key]")
+            }.onFailure { Trace.log("remove old pref FAIL [$key]", it) }
+            Trace.log("plainChoice replaced [$key]")
+        }.onFailure { Trace.log("replaceWithRealDropDown FAIL [$key]", it) }
+    }
+
+    /** miuix DropDownPreference 的当前值存在私有字段 c；显示文本即值 */
+    private fun setDropDownValue(dd: Any, ddCls: Class<*>, displayValue: String) {
+        runCatching {
+            ddCls.getDeclaredField("c").apply { isAccessible = true }.set(dd, displayValue)
+        }.onFailure { Trace.log("setDropDownValue FAIL: $it") }
+    }
+
+    /** value → 显示文本（找不到就用原值） */
+    private fun displayOf(entries: Array<String>, values: Array<String>, value: String): String {
+        val i = values.indexOf(value)
+        return if (i >= 0 && i < entries.size) entries[i] else value
+    }
+
+    /** 显示文本 → value */
+    private fun valueOf(entries: Array<String>, values: Array<String>, picked: String): String {
+        val i = entries.indexOf(picked)
+        return if (i >= 0 && i < values.size) values[i] else picked
     }
 
     /** androidx.preference.h.o(CharSequence) = findPreference（RE 确认） */

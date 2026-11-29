@@ -1,8 +1,9 @@
 package com.dlmanager.enhance.abdm
 
 import android.app.Application
-import android.util.Log
+import com.dlmanager.enhance.xposed.Trace
 import io.github.libxposed.api.XposedInterface
+import java.io.File
 
 /**
  * 把「下载管理程序」里的迅雷下载引擎整体换成 AB Download Manager。
@@ -15,29 +16,70 @@ import io.github.libxposed.api.XposedInterface
  * 因为 ABDM 没有这些协议引擎。
  */
 object XunleiHooks {
-    private const val TAG = "DLM-XLHook"
     private const val MGR = "com.xunlei.downloadlib.XLDownloadManager"
     private const val PARAM_P2SP = "com.xunlei.downloadlib.parameter.P2spTaskParam"
     private const val PARAM_GET_TASK_ID = "com.xunlei.downloadlib.parameter.GetTaskId"
     private const val PARAM_TASK_INFO = "com.xunlei.downloadlib.parameter.XLTaskInfo"
+    private const val THREAD_CLS = "com.android.providers.downloads.xunlei.XLDownloadThread"
+    private const val STATE_CLS = "com.android.providers.downloads.model.State"
+    private const val DOWNLOAD_THREAD_CLS = "com.android.providers.downloads.DownloadThread"
+
+    /** 原始类型引用，供所有 hook 共用（避免在 install 局部定义后外部无法复用） */
+    private val longT = Long::class.javaPrimitiveType!!
+    private val intT = Int::class.javaPrimitiveType!!
+
+    /**
+     * 当前线程所属的迅雷 tid。
+     *
+     * 实现思路：hook `getTaskId()`（protected，loopProgress 每轮必调，且早于本轮的
+     * checkFileSize/checkTaskStatus/checkSpace），反射读 `mTaskId`。
+     * 这样不需要 hook private 方法，也能在检查点知道当前是不是 ABDM 任务。
+     */
+    private val xlCurrentTid = ThreadLocal<Long>()
+    private val currentHostId = ThreadLocal<Long>()
+
+    private fun isAbdmCurrentTask(): Boolean =
+        (xlCurrentTid.get() ?: -1L).let { XunleiCompat.hasTask(it) }
+
+    private fun readMTaskId(self: Any): Long =
+        runCatching {
+            Class.forName(THREAD_CLS, false, self.javaClass.classLoader)
+                .getDeclaredField("mTaskId").apply { isAccessible = true }.getLong(self)
+        }.getOrDefault(-1L)
 
     fun install(api: XposedInterface, cl: ClassLoader) {
+        runCatching {
+            com.dlmanager.enhance.xposed.Trace.setEnabled(AbdmSettings.load().debugLog)
+        }
+        com.dlmanager.enhance.xposed.Trace.log("MODULE BUILD=20261117-b31 XunleiHooks.install begin")
         val app = currentApplication()
         if (app != null) {
             runCatching { XunleiCompat.attach(app) }
-                .onFailure { Log.e(TAG, "attach engine failed", it) }
+                .onFailure { Trace.log("attach engine failed", it) }
         }
 
         val mgrCls = runCatching { Class.forName(MGR, false, cl) }.getOrNull()
         if (mgrCls == null) {
-            Log.w(TAG, "$MGR not found, skip")
+            Trace.log("$MGR not found, skip")
             return
         }
         val p2spCls = Class.forName(PARAM_P2SP, false, cl)
         val taskIdCls = Class.forName(PARAM_GET_TASK_ID, false, cl)
         val taskInfoCls = Class.forName(PARAM_TASK_INFO, false, cl)
-        val longT = Long::class.javaPrimitiveType!!
-        val intT = Int::class.javaPrimitiveType!!
+        val stateCls = Class.forName(STATE_CLS, false, cl)
+
+        // 宿主数据库删除后（包括暂停任务），按宿主 ID 定位对应 AB 任务。
+        runCatching {
+            val service = Class.forName("com.android.providers.downloads.service.DownloadService", false, cl)
+            val delete = service.getDeclaredMethod("deleteDownloadLocked", longT).apply { isAccessible = true }
+            api.hook(delete).intercept { chain ->
+                val hostId = (chain.getArg(0) as? Long) ?: -1L
+                val context = chain.getThisObject() as? android.content.Context
+                if (hostId >= 0 && context != null) AbdmEngine.deleteHostTask(hostId, context)
+                chain.proceed()
+            }
+            Trace.log("hooked host deleteDownloadLocked")
+        }.onFailure { Trace.log("hook host deleteDownloadLocked failed", it) }
 
         // 1) createP2spTask(P2spTaskParam, GetTaskId) -> int
         runCatching {
@@ -51,11 +93,11 @@ object XunleiHooks {
                 runCatching {
                     val args = chain.getArgs()
                     val ctx = resolveContext(chain.getThisObject()) ?: app
-                    XunleiCompat.createP2spTask(ctx, args[0] ?: return@runCatching 1, args[1])
-                }.onFailure { Log.w(TAG, "createP2spTask body failed", it) }.getOrDefault(1)
+                    XunleiCompat.createP2spTask(ctx, args[0] ?: return@runCatching 1, args[1], currentHostId.get() ?: -1L)
+                }.onFailure { Trace.log("createP2spTask body failed", it) }.getOrDefault(1)
             }
-            Log.i(TAG, "hooked createP2spTask")
-        }.onFailure { Log.e(TAG, "hook createP2spTask failed", it) }
+            Trace.log("hooked createP2spTask")
+        }.onFailure { Trace.log("hook createP2spTask failed", it) }
 
         // 2) startTask(long) -> int
         runCatching {
@@ -65,8 +107,8 @@ object XunleiHooks {
                 if (!XunleiCompat.hasTask(tid)) return@intercept chain.proceed()
                 XunleiCompat.startTask(tid)
             }
-            Log.i(TAG, "hooked startTask")
-        }.onFailure { Log.e(TAG, "hook startTask failed", it) }
+            Trace.log("hooked startTask")
+        }.onFailure { Trace.log("hook startTask failed", it) }
 
         // 3) stopTask(long) -> int
         runCatching {
@@ -76,8 +118,8 @@ object XunleiHooks {
                 if (!XunleiCompat.hasTask(tid)) return@intercept chain.proceed()
                 XunleiCompat.stopTask(tid)
             }
-            Log.i(TAG, "hooked stopTask")
-        }.onFailure { Log.e(TAG, "hook stopTask failed", it) }
+            Trace.log("hooked stopTask")
+        }.onFailure { Trace.log("hook stopTask failed", it) }
 
         // 3b) stopTaskWithReason(long, int) -> int
         runCatching {
@@ -86,10 +128,14 @@ object XunleiHooks {
             api.hook(m).intercept { chain ->
                 val tid = (chain.getArg(0) as? Long) ?: 0L
                 if (!XunleiCompat.hasTask(tid)) return@intercept chain.proceed()
+                val reason = (chain.getArg(1) as? Int) ?: 0
+                // 宿主在任务被取消/删除时使用 STATUS_CANCELED (490)。
+                // 普通暂停及网络错误不能按删除处理，否则会丢失续传数据。
+                if (reason == 490) XunleiCompat.markTaskDeleted(tid)
                 XunleiCompat.stopTask(tid)
             }
-            Log.i(TAG, "hooked stopTaskWithReason")
-        }.onFailure { Log.e(TAG, "hook stopTaskWithReason failed", it) }
+            Trace.log("hooked stopTaskWithReason")
+        }.onFailure { Trace.log("hook stopTaskWithReason failed", it) }
 
         // 4) releaseTask(long) -> int
         runCatching {
@@ -99,8 +145,8 @@ object XunleiHooks {
                 if (!XunleiCompat.hasTask(tid)) return@intercept chain.proceed()
                 XunleiCompat.releaseTask(tid)
             }
-            Log.i(TAG, "hooked releaseTask")
-        }.onFailure { Log.e(TAG, "hook releaseTask failed", it) }
+            Trace.log("hooked releaseTask")
+        }.onFailure { Trace.log("hook releaseTask failed", it) }
 
         // 5) getTaskInfo(long, int, XLTaskInfo) -> int
         runCatching {
@@ -113,10 +159,10 @@ object XunleiHooks {
                     if (!XunleiCompat.hasTask(tid)) return@runCatching chain.proceed()
                     val info = args[2] ?: return@runCatching 1
                     XunleiCompat.getTaskInfo(tid, info)
-                }.onFailure { Log.w(TAG, "getTaskInfo body failed", it) }.getOrDefault(1)
+                }.onFailure { Trace.log("getTaskInfo body failed", it) }.getOrDefault(1)
             }
-            Log.i(TAG, "hooked getTaskInfo")
-        }.onFailure { Log.e(TAG, "hook getTaskInfo failed", it) }
+            Trace.log("hooked getTaskInfo")
+        }.onFailure { Trace.log("hook getTaskInfo failed", it) }
 
         // 6) setSpeedLimit(long, long) -> int
         runCatching {
@@ -128,8 +174,8 @@ object XunleiHooks {
                 val limit = (chain.getArg(1) as? Long) ?: 0L
                 XunleiCompat.setSpeedLimit(tid, limit)
             }
-            Log.i(TAG, "hooked setSpeedLimit")
-        }.onFailure { Log.e(TAG, "hook setSpeedLimit failed", it) }
+            Trace.log("hooked setSpeedLimit")
+        }.onFailure { Trace.log("hook setSpeedLimit failed", it) }
 
         // 7) 强制 HTTP/HTTPS 任务走迅雷线程（= 我们的 ABDM）
         //    BT / 磁力 / emule / m3u8 的类型判定在 mark 之前就分支了，不受影响
@@ -142,15 +188,19 @@ object XunleiHooks {
             val markField = infoCls.getDeclaredField("mXlTaskOpenMark")
                 .apply { isAccessible = true }
             api.hook(getThread).intercept { chain ->
+                val before = runCatching { markField.getInt(chain.getThisObject()) }.getOrDefault(-1)
+                Trace.log("getDownloadThread called, mark=$before")
                 // 引擎开启时才强制走迅雷线程（= ABDM）；关闭则保持原厂行为
                 if (AbdmSettings.load().enabled) {
                     runCatching { markField.setInt(chain.getThisObject(), 1) }
-                        .onFailure { Log.w(TAG, "force xl mark failed", it) }
+                        .onFailure { Trace.log("force xl mark failed", it) }
                 }
-                chain.proceed()
+                val r = chain.proceed()
+                Trace.log("getDownloadThread -> ${r?.javaClass?.simpleName ?: "null"}")
+                r
             }
-            Log.i(TAG, "hooked getDownloadThread (force ABDM for HTTP/HTTPS)")
-        }.onFailure { Log.e(TAG, "hook getDownloadThread failed", it) }
+            Trace.log("hooked getDownloadThread (force ABDM for HTTP/HTTPS)")
+        }.onFailure { Trace.log("hook getDownloadThread failed", it) }
 
         // 8) 下载头阶段：跳过迅雷 native 的 header 轮询，直接回填 ABDM 探测到的长度
         runCatching {
@@ -167,15 +217,166 @@ object XunleiHooks {
                 if (!XunleiCompat.hasTask(tid)) {
                     chain.proceed()
                 } else {
-                    runCatching { XunleiCompat.prepareState(tid, chain.getArg(1)!!) }
-                        .onFailure { Log.w(TAG, "prepareState failed", it) }
+                    val state = chain.getArg(1)!!
+                    runCatching {
+                        XunleiCompat.prepareState(tid, state)
+                        val update = Class.forName(DOWNLOAD_THREAD_CLS, false, cl)
+                            .getDeclaredMethod("updateDatabaseFromHeaders", stateCls).apply { isAccessible = true }
+                        update.invoke(chain.getThisObject(), state)
+                    }.onFailure { Trace.log("prepareState/update database failed", it) }
                     null
                 }
             }
-            Log.i(TAG, "hooked getDownloadHeader (ABDM supplies length)")
-        }.onFailure { Log.e(TAG, "hook getDownloadHeader failed", it) }
+            Trace.log("hooked getDownloadHeader (ABDM supplies length)")
+        }.onFailure { Trace.log("hook getDownloadHeader failed", it) }
 
-        Log.i(TAG, "xunlei -> ABDM hooks installed")
+        // 9) 下载线程真正入口，用于定位断点
+        runCatching {
+            val threadCls2 = Class.forName(
+                "com.android.providers.downloads.xunlei.XLDownloadThread", false, cl
+            )
+            val stateCls2 = Class.forName(
+                "com.android.providers.downloads.model.State", false, cl
+            )
+            val m2 = threadCls2.getDeclaredMethod("executeDownload", stateCls2)
+                .apply { isAccessible = true }
+            api.hook(m2).intercept { chain ->
+                runCatching {
+                    val st = chain.getArg(0)
+                    val f = st?.javaClass?.getDeclaredField("mRequestUri")
+                        ?.apply { isAccessible = true }
+                    Trace.log("executeDownload uri=${f?.get(st)}")
+                }.onFailure { Trace.log("executeDownload log failed", it) }
+                chain.proceed()
+            }
+            Trace.log("hooked executeDownload")
+        }.onFailure { Trace.log("hook executeDownload failed", it) }
+
+        // 10) startTask(State) 埋点：header 之后是否继续
+        runCatching {
+            val threadCls3 = Class.forName(
+                "com.android.providers.downloads.xunlei.XLDownloadThread", false, cl
+            )
+            val stateCls3 = Class.forName(
+                "com.android.providers.downloads.model.State", false, cl
+            )
+            val m3 = threadCls3.getDeclaredMethod("startTask", stateCls3)
+                .apply { isAccessible = true }
+            api.hook(m3).intercept { chain ->
+                val state = chain.getArg(0)
+                val hostId = runCatching { state?.javaClass?.getField("mId")?.getLong(state) ?: -1L }.getOrDefault(-1L)
+                currentHostId.set(hostId)
+                try { chain.proceed() } finally { currentHostId.remove() }
+            }
+            Trace.log("hooked startTask(State)")
+        }.onFailure { Trace.log("hook startTask(State) failed", it) }
+
+        // 11) 一堆 native“设置属性”方法：我们的任务不在 native 引擎里，
+        //圠直接返回失败（如 setFileName -> XL_TASK_NOT_EXIST）会让上层抛异常。
+        // 对这些方法：本引擎任务直接回 9000 成功，其他任务原样放行。
+        val setterSigs: List<Pair<String, Array<Class<*>>>> = listOf(
+            "setFileName" to arrayOf(longT, String::class.java),
+            "setTaskUidWithPid" to arrayOf(longT, intT, intT),
+            "setDownloadTaskOrigin" to arrayOf(longT, String::class.java),
+            "changeOriginRes" to arrayOf(longT, String::class.java),
+            "setOriginUserAgent" to arrayOf(longT, String::class.java),
+            "setTaskSocketMark" to arrayOf(longT, intT),
+        )
+        for (pair in setterSigs) {
+            val name = pair.first
+            val sig = pair.second
+            runCatching {
+                val m = mgrCls.getDeclaredMethod(name, *sig).apply { isAccessible = true }
+                api.hook(m).intercept { chain ->
+                    val tid = (chain.getArg(0) as? Long) ?: 0L
+                    if (XunleiCompat.hasTask(tid)) XunleiCompat.LXL_SUCCESS else chain.proceed()
+                }
+                Trace.log("hooked $name (passthrough success)")
+            }.onFailure { Trace.log("hook $name failed", it) }
+        }
+
+        // 12) setHttpHeaderProperty(tid,key,value)：迅雷逐个补 HTTP 头，
+        //     必须收集给 ABDM（否则 CDN 会返回 408/403）
+        runCatching {
+            val m = mgrCls.getDeclaredMethod(
+                "setHttpHeaderProperty", longT, String::class.java, String::class.java
+            ).apply { isAccessible = true }
+            api.hook(m).intercept { chain ->
+                val tid = (chain.getArg(0) as? Long) ?: 0L
+                if (!XunleiCompat.hasTask(tid)) return@intercept chain.proceed()
+                val k = chain.getArg(1) as? String
+                val v = chain.getArg(2) as? String
+                XunleiCompat.setHeader(tid, k, v)
+                XunleiCompat.LXL_SUCCESS
+            }
+            Trace.log("hooked setHttpHeaderProperty -> ABDM headers")
+        }.onFailure { Trace.log("hook setHttpHeaderProperty failed", it) }
+
+        // throwException(String,int)：上层判定异常中断下载时调用 → 精确记录停机原因
+            runCatching {
+                val tcls = Class.forName("com.android.providers.downloads.xunlei.XLDownloadThread", false, cl)
+                val mt = tcls.getDeclaredMethod("throwException", String::class.java, Int::class.javaPrimitiveType)
+                    .apply { isAccessible = true }
+                api.hook(mt).intercept { chain ->
+                    Trace.log("throwException: msg=${chain.getArg(0)} code=${chain.getArg(1)}")
+                    Throwable("throwException stack").stackTrace.take(18).forEach { Trace.log("  at $it") }
+                    chain.proceed()
+                }
+                Trace.log("hooked throwException")
+            }.onFailure { Trace.log("hook throwException FAIL: $it") }
+
+            // 13) 当前线程 tid 追踪：hook `getTaskId()`（protected，loopProgress 每轮必调，
+        //     且本轮调用早于 checkFileSize/checkTaskStatus/checkSpace），反射读 mTaskId。
+        //     这样检查点无需 hook private 方法就能知道当前是不是 ABDM 任务。
+        runCatching {
+            val threadCls = Class.forName(THREAD_CLS, false, cl)
+            val m = threadCls.getDeclaredMethod("getTaskId").apply { isAccessible = true }
+            api.hook(m).intercept { chain ->
+                xlCurrentTid.set(readMTaskId(chain.getThisObject()))
+                chain.proceed()
+            }
+            Trace.log("hooked getTaskId (ABDM task tracking)")
+        }.onFailure { Trace.log("hook getTaskId tracking failed", it) }
+
+        // 14) 迅雷原生停机检查：ABDM 任务不兼容这些 native 语义，直接放行。
+        //     根因：部分 CDN 对 HEAD/GET 返回不同 Content-Length（实测 myron OTA 包
+        //     HEAD=13241328143、GET=10249390666），checkFileSize 必然 mismatch 并抛
+        //     StopRequestException；ABDM 的过渡态也会被 checkTaskStatus 误判为 FAILED/STOPPED。
+        fun hookCheck(name: String, params: Array<Class<*>>, shouldSkip: () -> Boolean) {
+            runCatching {
+                val threadCls = Class.forName(THREAD_CLS, false, cl)
+                val m = threadCls.getDeclaredMethod(name, *params).apply { isAccessible = true }
+                api.hook(m).intercept { chain ->
+                    if (shouldSkip()) {
+                        Trace.log("skip $name for ABDM task")
+                        return@intercept null
+                    }
+                    chain.proceed()
+                }
+                Trace.log("hooked $name (ABDM passthrough)")
+            }.onFailure { Trace.log("hook $name failed: $it") }
+        }
+
+        hookCheck("checkFileSize", arrayOf(longT)) { isAbdmCurrentTask() }
+        hookCheck("checkTaskStatus", arrayOf(taskInfoCls)) { isAbdmCurrentTask() }
+        hookCheck("checkSpace", arrayOf(stateCls, taskInfoCls)) { isAbdmCurrentTask() }
+
+        // checkFileExists(File, State) 定义在 DownloadThread（XLDownloadThread 继承）
+        runCatching {
+            val threadCls = Class.forName(DOWNLOAD_THREAD_CLS, false, cl)
+            val m = threadCls.getDeclaredMethod("checkFileExists", File::class.java, stateCls)
+                .apply { isAccessible = true }
+            api.hook(m).intercept { chain ->
+                if (isAbdmCurrentTask()) {
+                    Trace.log("skip checkFileExists for ABDM task")
+                    return@intercept null
+                }
+                chain.proceed()
+            }
+            Trace.log("hooked checkFileExists (ABDM passthrough)")
+        }.onFailure { Trace.log("hook checkFileExists failed: $it") }
+
+            Trace.log("xunlei -> ABDM hooks installed")
     }
 
     // ------------------------------------------------------------------ 工具

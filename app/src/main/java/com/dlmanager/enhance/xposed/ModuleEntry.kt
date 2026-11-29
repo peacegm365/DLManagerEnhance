@@ -19,6 +19,13 @@ class ModuleEntry : XposedModule() {
         if (pkg != ModuleRuntime.UI_PKG && pkg != ModuleRuntime.PROVIDER_PKG) return
         ModuleRuntime.init(this)
         val cl = param.classLoader
+        if (pkg == ModuleRuntime.PROVIDER_PKG) {
+            try {
+                com.dlmanager.enhance.abdm.AbdmSettings.installProviderBridge(this, cl)
+            } catch (t: Throwable) {
+                Log.e(ModuleRuntime.TAG, "ABDM settings bridge failed", t)
+            }
+        }
         Log.i(ModuleRuntime.TAG, "onPackageReady $pkg loader=$cl")
         
         // 仅 UI 进程安装界面改造 hooks
