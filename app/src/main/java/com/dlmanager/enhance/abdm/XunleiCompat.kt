@@ -86,7 +86,7 @@ object XunleiCompat {
 
     // ------------------------------------------------------------------ 1) 建句柄
 
-    fun createP2spTask(context: Context?, param: Any, getTaskId: Any?, hostId: Long): Int {
+    fun createP2spTask(context: Context?, param: Any, getTaskId: Any?, hostId: Long, requestedName: String?): Int {
         return runCatching {
             attach(context ?: appCtx ?: return LXL_FAIL)
 
@@ -115,6 +115,12 @@ object XunleiCompat {
 
             if (name.isNullOrBlank()) name = guessNameFromUrl(url)
             if (DownloadName.isGenerated(name)) name = DownloadName.fromUrl(url) ?: name
+            // An explicit file:// destination is the name chosen in the host dialog.
+            // Never replace it with a name inferred from the URL.
+            requestedName?.takeIf {
+                it.isNotBlank() && it != "." && it != ".." && it == File(it).name &&
+                    ir.amirab.util.FileNameValidator.isValidFileName(it)
+            }?.let { name = it }
 
             // param 里的 cookie / referer 也先收下
             val cookie = str(param, "mCookie")

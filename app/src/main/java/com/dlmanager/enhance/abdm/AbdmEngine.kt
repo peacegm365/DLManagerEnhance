@@ -331,6 +331,7 @@ object AbdmEngine {
                     else -> if (p.isCompleted) 3 else 0
                 }
             }
+            result.putBoolean("completed", item?.status == ir.amirab.downloader.downloaditem.DownloadStatus.Completed)
             result.putBoolean("found", true)
             result.putLongArray("starts", starts); result.putLongArray("ends", ends); result.putLongArray("currents", currents); result.putIntArray("statuses", statuses)
             result.putInt("active", statuses.count { it == 1 || it == 2 })

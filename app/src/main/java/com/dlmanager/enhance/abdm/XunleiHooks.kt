@@ -37,6 +37,7 @@ object XunleiHooks {
      */
     private val xlCurrentTid = ThreadLocal<Long>()
     private val currentHostId = ThreadLocal<Long>()
+    private val currentRequestedName = ThreadLocal<String>()
 
     private fun isAbdmCurrentTask(): Boolean =
         (xlCurrentTid.get() ?: -1L).let { XunleiCompat.hasTask(it) }
@@ -93,7 +94,7 @@ object XunleiHooks {
                 runCatching {
                     val args = chain.getArgs()
                     val ctx = resolveContext(chain.getThisObject()) ?: app
-                    XunleiCompat.createP2spTask(ctx, args[0] ?: return@runCatching 1, args[1], currentHostId.get() ?: -1L)
+                    XunleiCompat.createP2spTask(ctx, args[0] ?: return@runCatching 1, args[1], currentHostId.get() ?: -1L, currentRequestedName.get())
                 }.onFailure { Trace.log("createP2spTask body failed", it) }.getOrDefault(1)
             }
             Trace.log("hooked createP2spTask")
@@ -266,7 +267,16 @@ object XunleiHooks {
                 val state = chain.getArg(0)
                 val hostId = runCatching { state?.javaClass?.getField("mId")?.getLong(state) ?: -1L }.getOrDefault(-1L)
                 currentHostId.set(hostId)
-                try { chain.proceed() } finally { currentHostId.remove() }
+                val requestedName = runCatching {
+                    val info = Class.forName(DOWNLOAD_THREAD_CLS, false, cl)
+                        .getDeclaredField("mInfo").apply { isAccessible = true }.get(chain.getThisObject())
+                    val hint = info?.javaClass?.getField("mHint")?.get(info) as? String
+                    val uri = hint?.let { android.net.Uri.parse(it) }
+                    val continuing = state?.javaClass?.getField("mContinuingDownload")?.getBoolean(state) ?: false
+                    if (!continuing && uri?.scheme == "file") uri.lastPathSegment else null
+                }.getOrNull()
+                if (!requestedName.isNullOrBlank()) currentRequestedName.set(requestedName) else currentRequestedName.remove()
+                try { chain.proceed() } finally { currentHostId.remove(); currentRequestedName.remove() }
             }
             Trace.log("hooked startTask(State)")
         }.onFailure { Trace.log("hook startTask(State) failed", it) }
