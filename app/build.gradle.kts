@@ -9,7 +9,7 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "com.dlmanager.enhance.module"
+        applicationId = "io.github.peacegm365.dlmanagerenhance"
         minSdk = 26
         targetSdk = 37
         versionCode = 3
