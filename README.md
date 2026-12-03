@@ -17,7 +17,7 @@ AB 引擎接入了官方核心代码，但模块还包含宿主兼容和桥接�
 
 ## 安装与启用
 
-1. 安装模块 APK，包名为 `com.dlmanager.enhance.module`。
+1. 安装模块 APK，包名为 `io.github.peacegm365.dlmanagerenhance`。
 2. 在支持现代 Xposed API 的 LSPosed 环境中启用模块。
 3. 确保作用域包含：
    - `com.android.providers.downloads.ui`（下载管理界面）
@@ -36,6 +36,19 @@ AB 引擎接入了官方核心代码，但模块还包含宿主兼容和桥接�
 
 生成的调试 APK 位于 `app/build/outputs/apk/debug/`。项目构建配置中引用了本地调试签名文件；在其他环境构建 release 版本前，请自行配置签名。
 
+
+## 鸣谢
+
+本模块建立在以下开源项目之上，感谢作者与贡献者：
+
+- [AB Download Manager](https://github.com/amir1376/ab-download-manager) —— AB 下载引擎核心，本模块内嵌移植了其 `ir.amirab.*` 下载管理代码。
+- [DexKit](https://github.com/LuckyPray/DexKit) —— 运行时解析宿主混淆类与方法，是模块能跨下载管理版本工作的关键。
+- [Miuix](https://github.com/compose-miuix-ui/miuix) —— HyperOS 风格 Compose 组件库，界面样式对齐它的实现。
+- [libxposed API](https://github.com/libxposed/api) —— 现代 Xposed 模块接口。
+
+同时感谢以下依赖库：OkHttp、Okio、kotlinx.coroutines、kotlinx.serialization、kotlinx-datetime、Arrow、Kermit、m3u8-parser。
+
+以及提交反馈和建议的用户，问题报告帮助我定位了不少只在特定设备上出现的问题。
 
 ## 许可
 

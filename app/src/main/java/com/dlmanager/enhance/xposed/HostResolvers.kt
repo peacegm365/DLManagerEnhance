@@ -42,13 +42,21 @@ object HostResolvers {
     @Volatile private var bridge: DexKitBridge? = null
     @Volatile private var nativeReady = false
 
+    /** 宿主 dex 路径：重置解析时用同一批 APK 重建 bridge */
+    @Volatile private var apkPaths: List<String> = emptyList()
+
     private val cache = HashMap<String, Any?>()
 
     /** 宿主 base APK + split APK；DexKit 直接解析 dex，不依赖运行期类加载 */
     fun init(apkPaths: List<String>) {
+        this.apkPaths = apkPaths.filter { it.startsWith("/") }.distinct()
         if (bridge != null) return
+        createBridge()
+    }
+
+    private fun createBridge() {
         loadNative()
-        for (p in apkPaths.filter { it.startsWith("/") }.distinct()) {
+        for (p in apkPaths) {
             val t0 = System.currentTimeMillis()
             runCatching { DexKitBridge.create(p) }.onSuccess {
                 bridge = it
@@ -57,6 +65,61 @@ object HostResolvers {
             }.onFailure { Trace.log("DexKit create FAIL ($p): $it") }
         }
         if (bridge == null) Trace.log("DexKit unavailable — signature-only fallback")
+    }
+
+    /**
+     * 丢掉全部解析缓存并重建 DexKit bridge，供设置页「重新寻找混淆目标」使用。
+     * 同版本宿主在别的设备上首次解析失败（Context 未就绪、native 加载抖动）时，
+     * 可以原地重试，不必重启宿主。返回 bridge 是否可用。
+     */
+    fun reset(): Boolean {
+        synchronized(cache) { cache.clear() }
+        runCatching { bridge?.close() }
+        bridge = null
+        nativeReady = false
+        if (apkPaths.isEmpty()) return false
+        createBridge()
+        return bridge != null
+    }
+
+    /** 「重新寻找混淆目标」的一行结果 */
+    data class ResolveStatus(val label: String, val ok: Boolean, val detail: String? = null)
+
+    /** 逐个重跑关键解析器，返回可直接展示的成功/失败清单 */
+    fun resolveReport(cl: ClassLoader): List<ResolveStatus> = buildList {
+        fun add(label: String, ok: Boolean, detail: String? = null) {
+            add(ResolveStatus(label, ok, detail))
+        }
+        add("宿主 Context", hostContext(cl) != null)
+        add("DexKit", bridge != null, if (bridge == null) "未启用，改用签名兜底" else null)
+        val settings = settingsFragment(cl)
+        add("设置页 Fragment", settings != null, settings?.name)
+        val setup = settings?.let { settingsSetupMethod(it, cl) }
+        add("设置页装配方法", setup != null, setup?.name)
+        val module = moduleSettingsFragment(cl)
+        add("模块设置页 Fragment", module != null, module?.name)
+        val config = prefs(cl)
+        add("配置单例", config != null, config?.name)
+        val dir = config?.let { prefsDownloadDir(it, cl) }
+        add("下载目录读取", dir != null, dir?.name)
+        val resetM = downloadPathResetMethod(cl)
+        add("存储目录覆写拦截", resetM != null, resetM?.let { "${it.declaringClass.name}.${it.name}" })
+        val setter = downloadPathDefaultSetter(cl)
+        add("默认目录写入拦截", setter != null, setter?.let { "${it.declaringClass.name}.${it.name}" })
+        val gate = bottomBarGate(cl)
+        add("底栏/双页开关", gate != null, gate?.let { "${it.declaringClass.name}.${it.name}" })
+        val home = homeController(cl)
+        add("主页控制器", home != null, home?.name)
+        val rank = rankFragment(cl)
+        add("热榜页 Fragment", rank != null, rank?.name)
+        val list = homeListFragment(cl)
+        add("首页列表 Fragment", list != null, list?.name)
+        val submits = listSubmitMethods(cl)
+        add("列表提交入口", submits.isNotEmpty(), "${submits.size} 个")
+        val model = taskModel(cl)
+        add("下载任务模型", model != null, model?.name)
+        val findPref = findPreferenceMethod(cl)
+        add("findPreference", findPref != null, findPref?.name)
     }
 
     private fun loadNative() {
@@ -707,6 +770,28 @@ object HostResolvers {
             !Modifier.isStatic(it.modifiers) && it.type == String::class.java
         }?.apply { isAccessible = true }
     }
+
+    /** PreferenceGroup 加/减条目：`void(Preference)` 添加、`boolean(Preference)` 移除（名随版本漂移） */
+    fun preferenceGroupAdd(group: Class<*>): Method? = cached("prefGroupAdd:${group.name}") {
+        hierarchy(group).firstNotNullOfOrNull { owner ->
+            owner.declaredMethods.singleOrNull {
+                it.parameterTypes.size == 1 && it.parameterTypes[0] == preferenceClassOrNull(owner) &&
+                    it.returnType == Void.TYPE
+            }?.apply { isAccessible = true }
+        }
+    }
+
+    fun preferenceGroupRemove(group: Class<*>): Method? = cached("prefGroupRemove:${group.name}") {
+        hierarchy(group).firstNotNullOfOrNull { owner ->
+            owner.declaredMethods.singleOrNull {
+                it.parameterTypes.size == 1 && it.parameterTypes[0] == preferenceClassOrNull(owner) &&
+                    it.returnType == Boolean::class.javaPrimitiveType
+            }?.apply { isAccessible = true }
+        }
+    }
+
+    private fun preferenceClassOrNull(owner: Class<*>): Class<*>? =
+        runCatching { Class.forName("androidx.preference.Preference", false, owner.classLoader) }.getOrNull()
 
     /** 继承链（含自身），到 Object 为止 */
     private fun hierarchy(cls: Class<*>): Sequence<Class<*>> = generateSequence(cls) { it.superclass }

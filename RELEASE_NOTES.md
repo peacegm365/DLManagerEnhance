@@ -1,15 +1,14 @@
-# DLManagerEnhance v1.0.18
+# DLManagerEnhance v1.0.19
 
 小米下载管理 LSPosed 模块更新。
 
 ## 更新日志
 
-- 适配更多版本
-- 修复新建下载存储目录无法保存
-- 系统调用强制走迅雷下载引擎
+- 新增重新寻找混淆目标
+- 优化混淆目标寻找代码
 
 ## 信息
 
-- 版本：1.0.18（versionCode 20）
+- 版本：1.0.19（versionCode 21）
 - 包名：io.github.peacegm365.dlmanagerenhance
 - 作用域：com.android.providers.downloads.ui / com.android.providers.downloads

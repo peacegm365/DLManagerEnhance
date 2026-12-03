@@ -35,6 +35,10 @@ object SettingsHooks {
     private const val KEY_ENGINE_ITEM = "xunlei_usage_permission"
     /** 旧版残留的「下载引擎智能切换」（存在就隐藏，避免重复） */
     private const val KEY_DOUBLE_ENGINE = "double_engine_toggle"
+    /** 原生「恢复默认存储目录」条目，「重新寻找混淆目标」挂在它下面 */
+    private const val KEY_REVERT_DEFAULT = "revert_default"
+    /** 模块追加的「重新寻找混淆目标」 */
+    private const val KEY_RESOLVE = "pref_dlm_resolve_targets"
 
     private const val VALUE_ABDM = "abdm"
     private const val VALUE_THUNDER = "thunder"
@@ -186,6 +190,10 @@ object SettingsHooks {
         runCatching { hookDownloadPathEntry(fragment, cl, findPref) }
             .onFailure { Trace.log("download_path entry hook FAIL: $it") }
 
+        // ③b 「重新寻找混淆目标」：紧跟在「恢复默认存储目录」下面
+        runCatching { addResolveTargetsEntry(fragment, cl, findPref) }
+            .onFailure { Trace.log("resolve targets entry FAIL: $it") }
+
         // ④ 以宿主当前 download_path 为准校正 provider 配置（否则 ABDM 落到系统 Download）。
         //    不能只在 cur.isBlank() 时同步：旧值 /Download/ 会一直残留，重置路径后也永不更新。
         runCatching {
@@ -200,6 +208,114 @@ object SettingsHooks {
                 Trace.log("migrated download dir: $cur -> $normalized")
             }
         }.onFailure { Trace.log("migrate download dir FAIL", it) }
+    }
+
+    /**
+     * 「重新寻找混淆目标」：挂在「恢复默认存储目录」下面（该条目缺失时退到「新建下载存储目录」下面）。
+     * 点击后清空解析缓存、重建 DexKit bridge、逐个重跑解析器，并把结果直接显示出来，
+     * 用于同版本宿主换设备后注入失败时的原地重试与定位。
+     */
+    private fun addResolveTargetsEntry(fragment: Any, cl: ClassLoader, findPref: Method) {
+        runCatching {
+            val anchor = runCatching { findPref.invoke(fragment, KEY_REVERT_DEFAULT) }.getOrNull()
+                ?: runCatching { findPref.invoke(fragment, KEY_DOWNLOAD_PATH) }.getOrNull()
+                ?: return@runCatching
+            val parent = anchor.javaClass.getMethod("getParent").invoke(anchor) ?: return@runCatching
+            val prefCls = HostResolvers.preferenceClass(cl)
+
+            val existing = runCatching { findPref.invoke(fragment, KEY_RESOLVE) }.getOrNull()
+            val pref = if (existing != null && prefCls.isInstance(existing)) existing else {
+                val ctx = anchor.javaClass.getMethod("getContext").invoke(anchor)
+                val p = prefCls.getConstructor(Context::class.java).newInstance(ctx)
+                p.javaClass.getMethod("setKey", String::class.java).invoke(p, KEY_RESOLVE)
+                p.javaClass.getMethod("setPersistent", Boolean::class.javaPrimitiveType).invoke(p, false)
+
+                // 宿主按 order 二分插入：先把 anchor 之后的条目整体后移一位，再占住 anchor+1
+                val anchorOrder = anchor.javaClass.getMethod("getOrder").invoke(anchor) as Int
+                runCatching {
+                    for (child in childrenOf(parent)) {
+                        if (child == null || child === p) continue
+                        val order = runCatching {
+                            child.javaClass.getMethod("getOrder").invoke(child) as Int
+                        }.getOrNull() ?: continue
+                        if (order > anchorOrder) {
+                            child.javaClass.getMethod("setOrder", Int::class.javaPrimitiveType)
+                                .invoke(child, order + 1)
+                        }
+                    }
+                }.onFailure { Trace.log("resolve entry reorder FAIL: $it") }
+                p.javaClass.getMethod("setOrder", Int::class.javaPrimitiveType).invoke(p, anchorOrder + 1)
+
+                val add = HostResolvers.preferenceGroupAdd(parent.javaClass)
+                    ?: return@runCatching Trace.log("addResolveTargetsEntry: add method not resolved")
+                add.invoke(parent, p)
+                p
+            }
+
+            pref.javaClass.getMethod("setTitle", CharSequence::class.java)
+                .invoke(pref, "重新寻找混淆目标")
+            pref.javaClass.getMethod("setSummary", CharSequence::class.java)
+                .invoke(pref, "解析失败时手动重试，无需重启宿主")
+
+            val listenerCls = HostResolvers.clickListenerClass(cl)
+            val listener = Proxy.newProxyInstance(cl, arrayOf(listenerCls)) { proxy, method, args ->
+                when {
+                    isClickCallback(method) -> {
+                        runCatching { showResolveResult(fragment, cl) }
+                            .onFailure { Trace.log("resolve targets run FAIL: $it") }
+                        true
+                    }
+                    method.name == "equals" -> proxy === args?.getOrNull(0)
+                    method.name == "hashCode" -> System.identityHashCode(proxy)
+                    method.name == "toString" -> "DLMResolveListener"
+                    else -> null
+                }
+            }
+            pref.javaClass.getMethod("setOnPreferenceClickListener", listenerCls).invoke(pref, listener)
+            Trace.log("resolve targets entry installed")
+        }.onFailure { Trace.log("addResolveTargetsEntry FAIL: $it") }
+    }
+
+    /** PreferenceGroup 的子条目列表（内部 List 字段，按类型取，不依赖混淆字段名） */
+    private fun childrenOf(group: Any): List<*> = runCatching {
+        var c: Class<*>? = group.javaClass
+        while (c != null && c != Any::class.java) {
+            val f = c.declaredFields.firstOrNull { List::class.java.isAssignableFrom(it.type) }
+            if (f != null) {
+                f.isAccessible = true
+                return@runCatching (f.get(group) as? List<*>) ?: emptyList<Any>()
+            }
+            c = c.superclass
+        }
+        emptyList<Any>()
+    }.getOrDefault(emptyList<Any>())
+
+    /** 重跑全部解析器并弹窗展示结果 */
+    private fun showResolveResult(fragment: Any, cl: ClassLoader) {
+        val bridgeOk = HostResolvers.reset()
+        val report = HostResolvers.resolveReport(cl)
+        val failed = report.count { !it.ok }
+        Trace.log("resolve targets: bridge=$bridgeOk failed=$failed/${report.size}")
+        report.filter { !it.ok }.forEach { Trace.log("  resolve MISS: ${it.label} ${it.detail ?: ""}") }
+
+        val text = buildString {
+            append("DexKit：").append(if (bridgeOk) "已重建" else "不可用（签名兜底）")
+            append("\n失败 ").append(failed).append(" / 共 ").append(report.size).append(" 项\n")
+            for (r in report) {
+                append('\n').append(if (r.ok) "✓ " else "✗ ").append(r.label)
+                r.detail?.let { append("  ").append(it) }
+            }
+        }
+        val act = fragment.javaClass.getMethod("getActivity").invoke(fragment) as? Activity ?: return
+        val builderCls = Class.forName("miuix.appcompat.app.AlertDialog\$Builder", false, cl)
+        val builder = builderCls.getConstructor(Context::class.java).newInstance(act)
+        val listenerCls = Class.forName("android.content.DialogInterface\$OnClickListener", false, cl)
+        builderCls.getMethod("setTitle", CharSequence::class.java)
+            .invoke(builder, if (failed == 0) "混淆目标已全部找到" else "有 $failed 项未找到")
+        builderCls.getMethod("setMessage", CharSequence::class.java).invoke(builder, text)
+        builderCls.getMethod("setPositiveButton", CharSequence::class.java, listenerCls)
+            .invoke(builder, "知道了", null)
+        builderCls.getMethod("show").invoke(builder)
     }
 
     private fun hookDownloadPathEntry(fragment: Any, cl: ClassLoader, findPref: Method) {
@@ -559,9 +675,12 @@ object SettingsHooks {
             val parent = old.javaClass.getMethod("getParent").invoke(old) ?: return@runCatching
             val ctx = old.javaClass.getMethod("getContext").invoke(old) as Context
             val widget = ctx.resources.getIdentifier("miuix_preference_widget_spinner", "layout", ctx.packageName)
-            check(widget != 0) { "native spinner widget layout not found" }
+            if (widget == 0) Trace.log("native engine dropdown: spinner widget layout not found (fallback widget)")
             val dd = dropdownCls.getConstructor(Context::class.java).newInstance(ctx)
-            dd.javaClass.getMethod("setWidgetLayoutResource", Int::class.javaPrimitiveType).invoke(dd, widget)
+            if (widget != 0) {
+                dd.javaClass.getMethod("setWidgetLayoutResource", Int::class.javaPrimitiveType)
+                    .invoke(dd, widget)
+            }
             dd.javaClass.getMethod("setPersistent", Boolean::class.javaPrimitiveType).invoke(dd, false)
             dd.javaClass.getMethod("setTitle", CharSequence::class.java).invoke(dd, title)
             dd.javaClass.getMethod("setKey", String::class.java).invoke(dd, key)
@@ -585,11 +704,17 @@ object SettingsHooks {
             dd.javaClass.getMethod("setOnPreferenceChangeListener", changeCls).invoke(dd, change)
             // 避免同 key 冲突；添加失败时恢复原条目。
             val prefCls = HostResolvers.preferenceClass(cl)
-            parent.javaClass.getMethod("k", prefCls).invoke(parent, old)
+            val remove = HostResolvers.preferenceGroupRemove(parent.javaClass)
+            val add = HostResolvers.preferenceGroupAdd(parent.javaClass)
+            if (add == null) {
+                Trace.log("native engine dropdown: add method not resolved")
+                return@runCatching
+            }
+            remove?.invoke(parent, old)
             try {
-                parent.javaClass.getMethod("b", prefCls).invoke(parent, dd)
+                add.invoke(parent, dd)
             } catch (error: Throwable) {
-                runCatching { parent.javaClass.getMethod("b", prefCls).invoke(parent, old) }
+                runCatching { add.invoke(parent, old) }
                 throw error
             }
             Trace.log("native engine dropdown installed (entries=${entriesSetter?.name} values=${valuesSetter?.name} value=${valueSetter?.name})")
