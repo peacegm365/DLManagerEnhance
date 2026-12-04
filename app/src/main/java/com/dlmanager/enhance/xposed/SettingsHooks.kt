@@ -147,7 +147,8 @@ object SettingsHooks {
             val onResume = HostResolvers.lifecycle(jCls, "onResume") ?: return@runCatching
             api.hook(onResume).intercept { chain ->
                 val result = chain.proceed()
-                refreshModuleEntry(chain.getThisObject(), cl)
+                val frag = chain.getThisObject()
+                refreshModuleEntry(frag, cl)
                 result
             }
             Trace.log("module entry visibility hook installed (${jCls.simpleName}.onResume)")
@@ -184,7 +185,7 @@ object SettingsHooks {
                         .invoke(p2, false)
                 }
             }.onFailure { Trace.log("hide double_engine FAIL: $it") }
-        }.onFailure { android.util.Log.w("DLM-Settings", "engine selector FAIL", it) }
+}.onFailure { android.util.Log.w("DLM-Settings", "engine selector FAIL", it) }
 
         // ③ 「新建下载存储目录」：弹对话框修改路径（用户要求）
         runCatching { hookDownloadPathEntry(fragment, cl, findPref) }
@@ -703,14 +704,25 @@ object SettingsHooks {
             }
             dd.javaClass.getMethod("setOnPreferenceChangeListener", changeCls).invoke(dd, change)
             // 避免同 key 冲突；添加失败时恢复原条目。
-            val prefCls = HostResolvers.preferenceClass(cl)
-            val remove = HostResolvers.preferenceGroupRemove(parent.javaClass)
             val add = HostResolvers.preferenceGroupAdd(parent.javaClass)
             if (add == null) {
                 Trace.log("native engine dropdown: add method not resolved")
                 return@runCatching
             }
-            remove?.invoke(parent, old)
+            // removePreference / addPreference 同签名，必须逐个试并核对条目真的被移出
+            val removers = HostResolvers.preferenceGroupRemovers(parent.javaClass)
+            if (removers.isEmpty()) Trace.log("native engine dropdown: remove method not resolved")
+            for (m in removers) {
+                runCatching { m.invoke(parent, old) }
+                if (childrenOf(parent).none { it === old }) break
+            }
+            if (childrenOf(parent).any { it === old }) {
+                // 兜底：仍留在 group 里就隐藏，避免与下拉重复显示
+                runCatching {
+                    old.javaClass.getMethod("setVisible", Boolean::class.javaPrimitiveType).invoke(old, false)
+                    Trace.log("native engine dropdown: old switch hidden (remove failed)")
+                }.onFailure { Trace.log("native engine dropdown: hide old switch FAIL", it) }
+            }
             try {
                 add.invoke(parent, dd)
             } catch (error: Throwable) {

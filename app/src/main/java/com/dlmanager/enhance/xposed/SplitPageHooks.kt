@@ -320,6 +320,7 @@ object SplitPageHooks {
         val insert = adapterCls?.let { HostResolvers.adapterInsertMethod(it) }
         val listCls = HostResolvers.homeListFragment(cl)
         val rankCls = HostResolvers.rankFragment(cl)
+        val modelCls = HostResolvers.taskModel(cl)
         if (adapterCls == null || insert == null || listCls == null) {
             Trace.log("page split: adapter/list not resolved")
             return

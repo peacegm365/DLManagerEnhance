@@ -136,11 +136,34 @@ object XunleiHooks {
             val m = mgrCls.getDeclaredMethod("startTask", longT).apply { isAccessible = true }
             api.hook(m).intercept { chain ->
                 val tid = (chain.getArg(0) as? Long) ?: 0L
-                if (!XunleiCompat.hasTask(tid)) return@intercept chain.proceed()
+                if (!XunleiCompat.hasTask(tid)) {
+                    // 非 ABDM 任务（BT/磁力等走原生迅雷）——诊断返回值，定位 114011 来源
+                    val ret = chain.proceed()
+                    Trace.log("startTask native tid=$tid ret=$ret")
+                    return@intercept ret
+                }
                 XunleiCompat.startTask(tid)
             }
             Trace.log("hooked startTask")
         }.onFailure { Trace.log("hook startTask failed", it) }
+
+        // 2b) createBtTask —— 诊断 BT 任务创建结果（ABDM 不支持 BT，只能走原生）
+        runCatching {
+            val btParam = runCatching { Class.forName("com.xunlei.downloadlib.parameter.BtTaskParam", false, cl) }.getOrNull()
+            val getId = runCatching { Class.forName("com.xunlei.downloadlib.parameter.GetTaskId", false, cl) }.getOrNull()
+            if (btParam != null && getId != null) {
+                val m = mgrCls.getDeclaredMethod("createBtTask", btParam, getId).apply { isAccessible = true }
+                api.hook(m).intercept { chain ->
+                    val ret = runCatching { chain.proceed() }.getOrNull()
+                    val tid = runCatching {
+                        chain.getArg(1)?.javaClass?.getMethod("getTaskId")?.invoke(chain.getArg(1)) as? Long
+                    }.getOrNull()
+                    Trace.log("createBtTask tid=$tid ret=$ret")
+                    ret
+                }
+                Trace.log("hooked createBtTask (diag)")
+            }
+        }.onFailure { Trace.log("hook createBtTask failed", it) }
 
         // 3) stopTask(long) -> int
         runCatching {

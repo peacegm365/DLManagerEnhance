@@ -781,14 +781,21 @@ object HostResolvers {
         }
     }
 
-    fun preferenceGroupRemove(group: Class<*>): Method? = cached("prefGroupRemove:${group.name}") {
+    /**
+     * PreferenceGroup 的「boolean(Preference)」全部候选。
+     * 注意 `addPreference` 与 `removePreference` 签名的 JVM 描述符完全一致（都返回 boolean），
+     * 用 `singleOrNull` 会同时命中两个 → 返回 null，导致旧条目永远移不掉。
+     * 调用方须逐个尝试并按实际效果（条目是否离开 group）判定。
+     */
+    fun preferenceGroupRemovers(group: Class<*>): List<Method> = cached("prefGroupRemove:${group.name}") {
+        val prefCls = preferenceClassOrNull(group)
         hierarchy(group).firstNotNullOfOrNull { owner ->
-            owner.declaredMethods.singleOrNull {
-                it.parameterTypes.size == 1 && it.parameterTypes[0] == preferenceClassOrNull(owner) &&
+            owner.declaredMethods.filter {
+                it.parameterTypes.size == 1 && it.parameterTypes[0] == prefCls &&
                     it.returnType == Boolean::class.javaPrimitiveType
-            }?.apply { isAccessible = true }
+            }.takeIf { it.isNotEmpty() }?.onEach { it.isAccessible = true }
         }
-    }
+    } ?: emptyList()
 
     private fun preferenceClassOrNull(owner: Class<*>): Class<*>? =
         runCatching { Class.forName("androidx.preference.Preference", false, owner.classLoader) }.getOrNull()
