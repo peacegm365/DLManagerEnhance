@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.peacegm365.dlmanagerenhance"
         minSdk = 26
         targetSdk = 37
-        versionCode = 22
-        versionName = "1.0.20"
+        versionCode = 23
+        versionName = "1.0.21"
     }
 
     signingConfigs {

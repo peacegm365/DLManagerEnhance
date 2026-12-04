@@ -1,5 +1,6 @@
 package com.dlmanager.enhance.xposed
 
+import com.dlmanager.enhance.abdm.AbdmSettings
 import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Field
 import java.util.ArrayList
@@ -28,6 +29,22 @@ import java.util.ArrayList
 object SplitPageHooks {
 
     private const val ARG_TAB = "dl_tab"
+
+    /** 双页分离开关：带短缓存，避免标题/icon 渲染时每次跨进程读配置 */
+    @Volatile private var splitOn = true
+    @Volatile private var splitReadAt = 0L
+    private fun splitEnabled(): Boolean {
+        val now = System.currentTimeMillis()
+        if (now - splitReadAt > 2000L || !splitInitialized) {
+            splitOn = runCatching { AbdmSettings.load().splitPages }.getOrDefault(true)
+            splitReadAt = now
+            splitInitialized = true
+        }
+        return splitOn
+    }
+    @Volatile private var splitInitialized = false
+    /** 设置页切换开关后立即失效缓存，返回页面即可生效 */
+    fun invalidateSplitCache() { splitInitialized = false }
     /** 卡片类型：「查看更多」收拢表头卡（126.07 与 126.03.24 都是 6，两版 smali 实测） */
     private const val TYPE_COMBINED_HEADER = 6
 
@@ -125,6 +142,7 @@ object SplitPageHooks {
             val barField = HostResolvers.fieldByType(host, "miuix.appcompat.app.ActionBar")
             api.hook(tabSelect).intercept { chain ->
                 val r = chain.proceed()
+                if (!splitEnabled()) return@intercept r
                 runCatching {
                     val h = chain.getThisObject() ?: return@runCatching
                     val page = pageField?.getInt(h) ?: 0
@@ -146,7 +164,9 @@ object SplitPageHooks {
         runCatching {
             val cls = Class.forName("miuix.appcompat.internal.app.widget.ActionBarView", false, cl)
             val setTitle = cls.getDeclaredMethod("setTitle", CharSequence::class.java)
-            api.hook(setTitle).intercept { chain -> renameTitleArg(chain, cl) }
+            api.hook(setTitle).intercept { chain ->
+                if (!splitEnabled()) chain.proceed() else renameTitleArg(chain, cl)
+            }
             Trace.log("actionbar title render hook installed (${cls.name}.setTitle)")
         }.onFailure { Trace.log("actionbar title render hook FAIL: ${it.javaClass.simpleName} $it") }
 
@@ -162,7 +182,7 @@ object SplitPageHooks {
                     it.name == "setText" && it.parameterTypes.size == 1 &&
                         it.parameterTypes[0] == CharSequence::class.java
                 } ?: return@runCatching Trace.log("bottom tab label: $clsName 无 setTitle/setText")
-                api.hook(target).intercept { chain -> renameTitleArg(chain, cl) }
+                api.hook(target).intercept { chain -> if (splitEnabled()) renameTitleArg(chain, cl) else chain.proceed() }
                 Trace.log("bottom tab label hook installed (${cls.name}.${target.name})")
             }.onFailure { Trace.log("bottom tab label hook skipped ($clsName): ${it.javaClass.simpleName}") }
         }
@@ -177,7 +197,7 @@ object SplitPageHooks {
                 )
                 api.hook(inflate).intercept { chain ->
                     val r = chain.proceed()
-                    rename(chain.getArg(1))
+                    if (splitEnabled()) rename(chain.getArg(1))
                     r
                 }
                 Trace.log("bottom nav menu rename hook installed ($clsName.inflate)")
@@ -198,6 +218,7 @@ object SplitPageHooks {
                     val setText = cls.getDeclaredMethod("setText", Int::class.javaPrimitiveType)
                     api.hook(setText).intercept { chain ->
                         val r = chain.proceed()
+                        if (!splitEnabled()) return@intercept r
                         runCatching {
                             val mapped = when (chain.getArg(0) as Int) {
                                 HostResolvers.resId(cl, "download", "string") ->
@@ -328,6 +349,7 @@ object SplitPageHooks {
         val listMethod = HostResolvers.adapterList(adapterCls)
         api.hook(insert).intercept { chain ->
             val r = chain.proceed()
+            if (!splitEnabled()) return@intercept r
             runCatching {
                 val pos = chain.getArg(0) as Int
                 val frag = chain.getArg(1) ?: return@runCatching
@@ -363,6 +385,7 @@ object SplitPageHooks {
         }
         for (m in submits) {
             api.hook(m).intercept { chain ->
+                if (!splitEnabled()) return@intercept chain.proceed()
                 val args = chain.getArgs().toMutableList()
                 // 返回 true 表示已按 dl_tab 换好分区列表
                 val replaced = runCatching {

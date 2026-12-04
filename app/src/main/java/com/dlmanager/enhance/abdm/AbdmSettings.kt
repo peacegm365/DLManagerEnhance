@@ -26,6 +26,8 @@ object AbdmSettings {
 
     data class Values(
         var enabled: Boolean = true,
+        /** 「下载中 / 已下载」双页分离；关闭后恢复宿主原生页面 */
+        var splitPages: Boolean = true,
         var threads: Int = 8,
         var dynamicPart: Boolean = true,
         var minPartKb: Int = 512,
@@ -94,6 +96,7 @@ object AbdmSettings {
         }
         return Values(
             enabled = p.getProperty("enabled")?.toBooleanStrictOrNull() ?: true,
+            splitPages = p.getProperty("split_pages")?.toBooleanStrictOrNull() ?: true,
             threads = (p.getProperty("threads")?.toIntOrNull() ?: 8).coerceIn(1, 256),
             dynamicPart = p.getProperty("dynamic_part")?.toBooleanStrictOrNull() ?: true,
             minPartKb = (p.getProperty("min_part_kb")?.toIntOrNull() ?: 512).coerceIn(1, 2097152),
@@ -112,6 +115,7 @@ object AbdmSettings {
         check(dir.isDirectory || dir.mkdirs()) { "Cannot create private settings directory" }
         val p = Properties().apply {
             setProperty("enabled", v.enabled.toString())
+            setProperty("split_pages", v.splitPages.toString())
             setProperty("threads", v.threads.toString())
             setProperty("dynamic_part", v.dynamicPart.toString())
             setProperty("min_part_kb", v.minPartKb.toString())
@@ -134,6 +138,7 @@ object AbdmSettings {
 
     private fun toBundle(v: Values) = Bundle().apply {
         putBoolean("enabled", v.enabled)
+        putBoolean("split_pages", v.splitPages)
         putInt("threads", v.threads)
         putBoolean("dynamic_part", v.dynamicPart)
         putInt("min_part_kb", v.minPartKb)
@@ -147,6 +152,7 @@ object AbdmSettings {
 
     private fun applyChanges(v: Values, b: Bundle) {
         if (b.containsKey("enabled")) v.enabled = b.getBoolean("enabled")
+        if (b.containsKey("split_pages")) v.splitPages = b.getBoolean("split_pages")
         if (b.containsKey("threads")) v.threads = b.getInt("threads").coerceIn(1, 256)
         if (b.containsKey("dynamic_part")) v.dynamicPart = b.getBoolean("dynamic_part")
         if (b.containsKey("min_part_kb")) v.minPartKb = b.getInt("min_part_kb").coerceIn(1, 2097152)

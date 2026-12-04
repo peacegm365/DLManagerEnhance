@@ -39,11 +39,18 @@ object SettingsHooks {
     private const val KEY_REVERT_DEFAULT = "revert_default"
     /** 模块追加的「重新寻找混淆目标」 */
     private const val KEY_RESOLVE = "pref_dlm_resolve_targets"
+    /** 模块追加的「双页分离」开关（与引擎无关，常驻显示） */
+    private const val KEY_SPLIT_PAGES = "pref_dlm_split_pages"
 
     private const val VALUE_ABDM = "abdm"
     private const val VALUE_THUNDER = "thunder"
     private val ENGINE_ENTRIES = arrayOf("迅雷下载引擎", "AB下载引擎")
     private val ENGINE_VALUES = arrayOf(VALUE_THUNDER, VALUE_ABDM)
+
+    /** 模块设置里的原生分组标题 */
+    private const val KEY_CAT_GENERAL = "pref_dlm_cat_general"
+    private const val KEY_CAT_ABDM = "pref_dlm_cat_abdm"
+
 
     private const val INFOFLOW_ACTIVITY =
         "com.android.providers.downloads.ui.activity.InfoFlowSettingActivity"
@@ -494,47 +501,91 @@ object SettingsHooks {
             }
         }.onFailure { Trace.log("hide info_show FAIL: $it") }
 
-        // ② 下载线程数 / 最大并发下载数（原位改造为输入弹窗）
-        setupNumberItem(fragment, cl, KEY_PREF_INFO_WIFI, "下载线程数", v.threads.toLong(), 1, 256, "线程") { n -> AbdmSettings.update { it.threads = n.toInt() } }
-        setupNumberItem(fragment, cl, KEY_PREF_RANK, "最大并发下载数", v.maxConcurrent.toLong(), 0, Int.MAX_VALUE.toLong(), "个（0 为不限）") { n -> AbdmSettings.update { it.maxConcurrent = n.toInt() } }
+        // 分组：通用 + AB 下载引擎（原生 PreferenceCategory，带标题）
+        val general = getOrCreateCategory(fragment, cl, findPref, KEY_CAT_GENERAL, "通用", KEY_PREF_INFO_SHOW)
+        val abdm = getOrCreateCategory(fragment, cl, findPref, KEY_CAT_ABDM, "AB 下载引擎设置", KEY_PREF_INFO_SHOW)
 
-        // ③ 动态分段（追加）
+        // ② 双页分离开关（模块通用设置，与是否选用 AB 引擎无关，始终显示）
+        addCheckBox(
+            fragment, cl, KEY_SPLIT_PAGES, "下载中与已下载分为两页",
+            "关闭后恢复宿主原生的单页列表",
+            v.splitPages, container = general,
+        ) { on ->
+            AbdmSettings.update { it.splitPages = on }
+            SplitPageHooks.invalidateSplitCache()
+        }
+
+        // ③ 下载线程数 / 最大并发下载数：隐藏宿主原位条目，改到 AB 分组内重建
+        for (k in listOf(KEY_PREF_INFO_WIFI, KEY_PREF_RANK)) {
+            runCatching {
+                findPref.invoke(fragment, k)?.let { p ->
+                    p.javaClass.getMethod("setVisible", Boolean::class.javaPrimitiveType).invoke(p, false)
+                }
+            }
+        }
+        addNumberItem(fragment, cl, "pref_dlm_threads", "下载线程数", v.threads.toLong(), 1, 256, "线程", container = abdm) { n -> AbdmSettings.update { it.threads = n.toInt() } }
+        addNumberItem(fragment, cl, "pref_dlm_concurrent", "最大并发下载数", v.maxConcurrent.toLong(), 0, Int.MAX_VALUE.toLong(), "个（0 为不限）", container = abdm) { n -> AbdmSettings.update { it.maxConcurrent = n.toInt() } }
+
+        // ④ 动态分段 / 最小分段 / 限速 / 重试 / 调试日志（AB 分组）
         addCheckBox(
             fragment, cl, "pref_abdm_dynamic_part", "动态分段",
             "按剩余大小自动拆分 / 合并分段",
-            v.dynamicPart,
+            v.dynamicPart, container = abdm,
         ) { on -> AbdmSettings.update { it.dynamicPart = on } }
 
-        // ④ 最小分段大小 / 全局限速 / 失败重试次数
-        addNumberItem(fragment, cl, "pref_abdm_min_part", "最小分段大小", v.minPartKb.toLong(), 1, 2097152, "KiB") { n -> AbdmSettings.update { it.minPartKb = n.toInt() } }
-        addNumberItem(fragment, cl, "pref_abdm_speed_limit", "全局限速", v.speedLimitMbps, 0, Long.MAX_VALUE / (1024L * 1024), "MiB/s（0 为不限）") { n -> AbdmSettings.update { it.speedLimitMbps = n } }
-        addNumberItem(fragment, cl, "pref_abdm_retry", "失败重试次数", v.retry.toLong(), 0, 1024, "次") { n -> AbdmSettings.update { it.retry = n.toInt() } }
+        addNumberItem(fragment, cl, "pref_abdm_min_part", "最小分段大小", v.minPartKb.toLong(), 1, 2097152, "KiB", container = abdm) { n -> AbdmSettings.update { it.minPartKb = n.toInt() } }
+        addNumberItem(fragment, cl, "pref_abdm_speed_limit", "全局限速", v.speedLimitMbps, 0, Long.MAX_VALUE / (1024L * 1024), "MiB/s（0 为不限）", container = abdm) { n -> AbdmSettings.update { it.speedLimitMbps = n } }
+        addNumberItem(fragment, cl, "pref_abdm_retry", "失败重试次数", v.retry.toLong(), 0, 1024, "次", container = abdm) { n -> AbdmSettings.update { it.retry = n.toInt() } }
 
-        // ⑤ 调试日志开关（默认开）
         addCheckBox(
             fragment, cl, "pref_abdm_debug_log", "调试日志",
             "写入新建下载存储目录下的 dlmanager_enhance.log",
-            v.debugLog,
+            v.debugLog, container = abdm,
         ) { on ->
             Trace.setEnabled(on)
             AbdmSettings.update { it.debugLog = on }
         }
-    }
 
-    private fun setupNumberItem(fragment: Any, cl: ClassLoader, key: String, title: String, current: Long, min: Long, max: Long, unit: String, save: (Long) -> Unit) {
+        // ⑤ 未选用 AB 引擎时隐藏整个 AB 分组（通用分组里的分离开关保留）
         runCatching {
-            val find = HostResolvers.findPreferenceMethod(cl) ?: return
-            val pref = find.invoke(fragment, key) ?: return
-            bindNumberItem(pref, fragment, cl, title, current, min, max, unit, save)
-        }.onFailure { Trace.log("number preference failed: $key", it) }
+            abdm?.let {
+                it.javaClass.getMethod("setVisible", Boolean::class.javaPrimitiveType)
+                    .invoke(it, v.enabled)
+            }
+        }.onFailure { Trace.log("AB category visibility FAIL: $it") }
     }
 
-    private fun addNumberItem(fragment: Any, cl: ClassLoader, key: String, title: String, current: Long, min: Long, max: Long, unit: String, save: (Long) -> Unit) {
+    /**
+     * 取或建一个带标题的 PreferenceCategory（幂等：onStart 会多次 rebuild）。
+     * 放在锚点所在 parent 下，order 紧跟锚点。
+     */
+    private fun getOrCreateCategory(
+        fragment: Any, cl: ClassLoader, findPref: Method,
+        key: String, title: String, anchorKey: String,
+    ): Any? = runCatching {
+        val anchor = findPref.invoke(fragment, anchorKey) ?: return@runCatching null
+        val parent = anchor.javaClass.getMethod("getParent").invoke(anchor) ?: return@runCatching null
+        findPref.invoke(fragment, key)?.let { return@runCatching it }
+        val catCls = Class.forName("androidx.preference.PreferenceCategory", false, cl)
+        val ctx = anchor.javaClass.getMethod("getContext").invoke(anchor)
+        val cat = newPreferenceInstance(catCls, ctx) ?: return@runCatching null
+        cat.javaClass.getMethod("setKey", String::class.java).invoke(cat, key)
+        cat.javaClass.getMethod("setTitle", CharSequence::class.java).invoke(cat, title)
+        cat.javaClass.getMethod("setPersistent", Boolean::class.javaPrimitiveType).invoke(cat, false)
+        val anchorOrder = anchor.javaClass.getMethod("getOrder").invoke(anchor) as Int
+        cat.javaClass.getMethod("setOrder", Int::class.javaPrimitiveType).invoke(cat, anchorOrder + 1)
+        val add = HostResolvers.preferenceGroupAdd(parent.javaClass) ?: return@runCatching null
+        add.invoke(parent, cat)
+        cat
+}.onFailure { Trace.log("getOrCreateCategory FAIL [$key]: $it") }.getOrNull()
+
+    private fun addNumberItem(fragment: Any, cl: ClassLoader, key: String, title: String, current: Long, min: Long, max: Long, unit: String, container: Any? = null, save: (Long) -> Unit) {
         runCatching {
             val find = HostResolvers.findPreferenceMethod(cl) ?: return
             val anchor = find.invoke(fragment, KEY_PREF_INFO_SHOW) ?: return
             val prefClass = HostResolvers.preferenceClass(cl)
-            val parent = anchor.javaClass.getMethod("getParent").invoke(anchor) ?: return
+            val hostParent = anchor.javaClass.getMethod("getParent").invoke(anchor) ?: return
+            val parent = container ?: hostParent
             val existing = find.invoke(fragment, key)
             val pref = existing ?: prefClass.getConstructor(Context::class.java).newInstance(anchor.javaClass.getMethod("getContext").invoke(anchor)).also {
                 it.javaClass.getMethod("setKey", String::class.java).invoke(it, key)
@@ -602,12 +653,14 @@ object SettingsHooks {
         title: String,
         summary: String,
         current: Boolean,
+        container: Any? = null,
         onToggle: (Boolean) -> Unit,
     ) {
         runCatching {
             val findPref = HostResolvers.findPreferenceMethod(cl) ?: return@runCatching
             val anchor = findPref.invoke(fragment, KEY_PREF_INFO_SHOW) ?: return@runCatching
-            val parent = anchor.javaClass.getMethod("getParent").invoke(anchor) ?: return@runCatching
+            val hostParent = anchor.javaClass.getMethod("getParent").invoke(anchor) ?: return@runCatching
+            val parent = container ?: hostParent
             val cbCls = Class.forName("androidx.preference.CheckBoxPreference", false, cl)
 
             // 幂等：已追加过则只刷新文案与状态
@@ -818,7 +871,7 @@ object SettingsHooks {
         }.onFailure { Trace.log("bottom bar gate hook FAIL: $it") }
     }
 
-    /** 「模块设置」入口：改名、清掉副标题，并按当前引擎选择决定是否显示 */
+    /** 「模块设置」入口：改名、清掉副标题，常驻显示（与是否选用 AB 引擎无关） */
     private fun refreshModuleEntry(fragment: Any?, cl: ClassLoader) {
         if (fragment == null) return
         runCatching {
@@ -831,10 +884,9 @@ object SettingsHooks {
                 infoFlow.javaClass.getMethod("setSummary", CharSequence::class.java)
                     .invoke(infoFlow, null)
             }
-            val show = AbdmSettings.load().enabled
             infoFlow.javaClass.getMethod("setVisible", Boolean::class.javaPrimitiveType)
-                .invoke(infoFlow, show)
-            Trace.log("module entry refreshed: visible=$show")
+                .invoke(infoFlow, true)
+            Trace.log("module entry refreshed: visible=true")
         }.onFailure { android.util.Log.w("DLM-Settings", "refreshModuleEntry FAIL", it) }
     }
 
