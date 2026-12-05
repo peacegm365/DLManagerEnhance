@@ -156,6 +156,13 @@ object HostResolvers {
         return hits.firstOrNull()
     }
 
+    /** DexKit 全部命中（供需要按结构筛选的调用方使用） */
+    private fun classDatas(matcher: ClassMatcher, label: String = ""): List<ClassData> {
+        val br = bridge ?: return emptyList()
+        return runCatching { br.findClass(FindClass.create().matcher(matcher)) }
+            .onFailure { Trace.log("dexkit findClass FAIL ($label): $it") }.getOrDefault(emptyList())
+    }
+
     /** DexKit 命中 → Class；否则按已验证版本的历史类名兜底（兜底也要通过 [valid] 结构校验） */
     private fun classOf(
         matcher: ClassMatcher,
@@ -164,15 +171,18 @@ object HostResolvers {
         label: String = "",
         valid: (Class<*>) -> Boolean = { true },
     ): Class<*>? {
-        classData(matcher, label)?.let { data ->
+        classDatas(matcher, label).forEach { data ->
             val c = runCatching { data.getInstance(cl) }
                 .onFailure { Trace.log("class instance FAIL ${data.name}: $it") }
                 .getOrNull()
-            if (c != null && valid(c)) return c
-            if (c != null) Trace.log("dexkit class ${data.name} 结构校验未通过 ($label)，改用兜底")
+            if (c != null && valid(c)) {
+                Trace.log("resolver class ($label): ${c.name} [dexkit]")
+                return c
+            }
+            if (c != null) Trace.log("dexkit class ${data.name} 结构校验未通过 ($label)")
         }
         return known.firstNotNullOfOrNull { load(it, cl)?.takeIf(valid) }
-            ?.also { Trace.log("resolver fallback class ($label): ${it.name}") }
+            ?.also { Trace.log("resolver class ($label): ${it.name} [fallback 硬编码类名]") }
     }
 
     private fun methodsIn(data: ClassData?, matcher: MethodMatcher, cl: ClassLoader, label: String = ""): List<Method> {
@@ -252,6 +262,7 @@ object HostResolvers {
         classOf(
             ClassMatcher.create().usingEqStrings(listOf("pref_category_one", "xunlei_usage_permission")),
             cl, listOf("J0.j", "I0.j"),
+            label = "settingsFragment",
         )
     }
 
@@ -289,6 +300,7 @@ object HostResolvers {
                 listOf("pref_info_flow_show", "pref_info_flow_only_wifi_load", "pref_rank_show"),
             ),
             cl, listOf("J0.m", "I0.m"),
+            label = "moduleSettingsFragment",
         )
     }
 
@@ -303,6 +315,7 @@ object HostResolvers {
                 listOf("info_flow_show", "key_rank_show", "info_flow_only_load_wifi_new", "Banner_show"),
             ),
             cl, listOf("T0.D", "S0.D"),
+            label = "prefs",
         )
     }
 
@@ -393,7 +406,7 @@ object HostResolvers {
 
     /** 底栏/双页框架开关（D0/c.i()，两版本类名方法名都未混淆） */
     fun bottomBarGate(cl: ClassLoader): Method? = cached("bottomBarGate") {
-        val cls = classOf(ClassMatcher.create().usingEqStrings(listOf("DMSUI_vip")), cl, listOf("D0.c"))
+        val cls = classOf(ClassMatcher.create().usingEqStrings(listOf("DMSUI_vip")), cl, listOf("D0.c"), label = "bottomBarGate")
             ?: return@cached null
         cls.declaredMethods.firstOrNull {
             Modifier.isStatic(it.modifiers) && it.parameterTypes.isEmpty() &&
@@ -414,6 +427,7 @@ object HostResolvers {
                         .addParamType("miuix.appcompat.app.ActionBar").returnType("void"),
                 ),
             cl, listOf("J0.h", "I0.h"),
+            label = "homeController",
         )
     }
 
@@ -426,13 +440,23 @@ object HostResolvers {
     /** 切页方法（126.07=i0(I) / 126.03.24=Y(I)）：private void(int) 且体内调 setTitle(I) */
     fun homeTabSelectMethod(host: Class<*>): Method? = cached("homeTabSelect:${host.name}") {
         val data = runCatching { bridge?.getClassData(host) }.getOrNull()
-        methodsIn(
+        val byInvoke = methodsIn(
             data,
             MethodMatcher.create().paramCount(1).addParamType("int").returnType("void")
                 .modifiers(Modifier.PRIVATE)
                 .addInvoke("Landroidx/appcompat/app/a;->setTitle(I)V"),
             host.classLoader ?: ClassLoader.getSystemClassLoader(), "homeTabSelect",
         ).firstOrNull()
+        if (byInvoke != null) return@cached byInvoke
+        // 调用类随版本变（不同的 ActionBar 实现）时，退化为「类内唯一的 private void(int)」，
+        // 且该方法体内确实写了标题相关资源（避免误命中其它分页逻辑）。
+        val candidates = host.declaredMethods.filter {
+            Modifier.isPrivate(it.modifiers) && it.parameterTypes.size == 1 &&
+                it.parameterTypes[0] == Int::class.javaPrimitiveType && it.returnType == Void.TYPE
+        }.onEach { it.isAccessible = true }
+        candidates.takeIf { it.size == 1 }?.first()?.also {
+            Trace.log("homeTabSelect: 退化为类内唯一 private void(int) = ${it.name}")
+        }
     }
 
     /** 当前页号字段：控制器内唯一的 int 实例字段（两版本都是 j） */
@@ -445,9 +469,13 @@ object HostResolvers {
         cls.declaredFields.singleOrNull { it.type.name == typeName }?.apply { isAccessible = true }
 
     /** ViewPager 适配器（126.07=J0/h$b / 126.03.24=I0/h$b）：控制器内类型为自身内部类的字段 */
-    fun homePagerAdapter(host: Class<*>): Class<*>? = host.declaredFields
-        .map { it.type }
-        .firstOrNull { it.name.startsWith("${host.name}$") && it.declaredMethods.any { m -> isFragmentAt(m) } }
+    fun homePagerAdapter(host: Class<*>): Class<*>? {
+        val fields = host.declaredFields.map { it.type }
+        // 优先「控制器内部类」，其次放宽到任意具备 e(int, Fragment) 的字段类型
+        return fields.firstOrNull { it.name.startsWith("${host.name}$") && it.declaredMethods.any { m -> isFragmentAt(m) } }
+            ?: fields.firstOrNull { it.declaredMethods.any { m -> isFragmentAt(m) } }
+                ?.also { Trace.log("pager adapter: 非内部类兜底命中 ${it.name}") }
+    }
 
     private fun isFragmentAt(m: Method): Boolean = m.parameterTypes.size == 2 &&
         m.parameterTypes[0] == Int::class.javaPrimitiveType &&
@@ -463,11 +491,25 @@ object HostResolvers {
             it.parameterTypes[0] == adapter && List::class.java.isAssignableFrom(it.returnType)
     }?.apply { isAccessible = true }
 
+    /**
+     * 适配器实例里保存 Fragment 的 List 字段（synthetic 访问器被 R8 内联掉时的兜底）。
+     * FragmentStatePagerAdapter 用 `mFragments`（List<Fragment>），FragmentPagerAdapter 用 `mFragments`（FragmentManager）。
+     */
+    fun adapterListField(adapter: Class<*>): Field? = runCatching {
+        hierarchy(adapter)
+            .flatMap { it.declaredFields.asSequence() }
+            .firstOrNull {
+                List::class.java.isAssignableFrom(it.type) &&
+                    (it.genericType?.typeName?.contains("Fragment") == true || it.name.contains("ragment"))
+            }?.apply { isAccessible = true }
+    }.getOrNull()
+
     /** 热榜页 Fragment（126.07=J0/s / 126.03.24=I0/q）：锚点 RankFragment + 榜单埋点前缀 */
     fun rankFragment(cl: ClassLoader): Class<*>? = cached("rankFragment") {
         classOf(
             ClassMatcher.create().usingEqStrings(listOf("RankFragment", "DownloadManager_detail_RankList_")),
             cl, listOf("J0.s", "I0.q"),
+            label = "rankFragment",
         )
     }
 
@@ -479,6 +521,7 @@ object HostResolvers {
         classOf(
             ClassMatcher.create().usingEqStrings(listOf("homepage_rank_url", "DownloadManager_detail_Banner_")),
             cl, listOf("J0.q", "I0.o"),
+            label = "homeListFragment",
         )
     }
 
@@ -510,14 +553,16 @@ object HostResolvers {
             MethodMatcher.create().paramCount(7).returnType("void").paramTypes(shape), cl, label = "listSubmit",
         )
         if (hits.isNotEmpty()) return@cached hits
-        // 形状常量匹配不到时放宽最后一参，再按 Java 类型复核
+        // 版本漂移时 `VideoEntranceRespose` 的包名可能变化：放宽最后一参，
+        // 只按「两个 List 分区 + 末参是 DTO 对象」识别，再用已解析的任务模型复核。
+        val model = taskModel(cl)
         methods(
             MethodMatcher.create().paramCount(7).returnType("void")
                 .paramTypes(listOf(null, "java.util.List", "java.util.List", null, null, null, null)),
             cl, label = "listSubmit.loose",
         ).filter {
             it.parameterTypes[1] == List::class.java && it.parameterTypes[2] == List::class.java &&
-                it.parameterTypes[6].name == VIDEO_DTO
+                (if (model != null) it.parameterTypes[6] == model else it.parameterTypes[6].name == VIDEO_DTO)
         }
     } ?: emptyList()
 
@@ -531,6 +576,7 @@ object HostResolvers {
                 .usingEqStrings(listOf("\\b111085\\b", " | "))
                 .addInterface("android.os.Parcelable"),
             cl, listOf("K0.b", "J0.a"),
+            label = "taskModel",
         )?.takeIf { looksLikeTaskModel(it) }
     }
 

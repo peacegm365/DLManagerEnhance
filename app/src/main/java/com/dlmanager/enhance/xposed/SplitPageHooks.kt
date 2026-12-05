@@ -43,6 +43,8 @@ object SplitPageHooks {
         return splitOn
     }
     @Volatile private var splitInitialized = false
+    /** section filter 只在首次生效时打一条明细日志，便于反馈者回报解析结果 */
+    private val sectionLogged = java.util.concurrent.atomic.AtomicBoolean(false)
     /** 设置页切换开关后立即失效缓存，返回页面即可生效 */
     fun invalidateSplitCache() { splitInitialized = false }
     /** 卡片类型：「查看更多」收拢表头卡（126.07 与 126.03.24 都是 6，两版 smali 实测） */
@@ -347,6 +349,8 @@ object SplitPageHooks {
             return
         }
         val listMethod = HostResolvers.adapterList(adapterCls)
+        val listField = HostResolvers.adapterListField(adapterCls)
+        if (listMethod == null && listField == null) Trace.log("page split: adapter list accessor missing (method & field)")
         api.hook(insert).intercept { chain ->
             val r = chain.proceed()
             if (!splitEnabled()) return@intercept r
@@ -359,7 +363,9 @@ object SplitPageHooks {
                 val args = android.os.Bundle().apply { putInt(ARG_TAB, 1) }
                 Class.forName("androidx.fragment.app.Fragment", false, cl)
                     .getMethod("setArguments", android.os.Bundle::class.java).invoke(repl, args)
-                val list = listMethod?.invoke(null, chain.getThisObject()) as? MutableList<Any?>
+                val self = chain.getThisObject()
+                val list = (listMethod?.invoke(null, self) as? MutableList<Any?>)
+                    ?: (listField?.let { runCatching { it.get(self) as? MutableList<Any?> }.getOrNull() })
                 if (list != null) {
                     val idx = if (list.size > 1 && list[1] === frag) 1 else list.indexOf(frag)
                     if (idx >= 0) {
@@ -376,6 +382,46 @@ object SplitPageHooks {
         }
         Trace.log("page1 swap hook installed (${adapterCls.simpleName}.${insert.name})")
 
+        // 兜底：hook 安装晚于宿主 insert 时（页列表已建好），拦截 adapter 的 getItem(int)
+        // —— 它在渲染页时读列表字段，返回前把位置 1 的热榜片段换成列表片段。
+        runCatching {
+            val getItem = adapterCls.declaredMethods.firstOrNull {
+                it.parameterTypes.size == 1 && it.parameterTypes[0] == Int::class.javaPrimitiveType &&
+                    it.returnType.name == "androidx.fragment.app.Fragment"
+            } ?: return@runCatching Trace.log("page1 getItem: adapter getItem(int) not resolved")
+            api.hook(getItem).intercept { chain ->
+                val r = chain.proceed()
+                if (r == null) return@intercept r
+                if (!splitEnabled()) {
+                    // 关闭分离：把已被替换的槽位回滚成宿主原生的热榜片段，
+                    // 否则关掉开关后页 1 仍是列表页（表现为「关不掉分离」）。
+                    runCatching {
+                        if ((chain.getArg(0) as? Int) != 1) return@runCatching
+                        if (tabOf(r) != 1) return@runCatching
+                        if (rankCls == null) return@runCatching
+                        val restored = rankCls.getConstructor().newInstance()
+                        Trace.log("page1 getItem restored: ${r.javaClass.simpleName} -> ${rankCls.simpleName}")
+                        return@intercept restored
+                    }.onFailure { Trace.log("page1 getItem restore FAIL: $it") }
+                    return@intercept r
+                }
+                runCatching {
+                    if ((chain.getArg(0) as? Int) != 1) return@runCatching
+                    if (rankCls != null && !rankCls.isInstance(r)) return@runCatching
+                    // 已在 hook 早期换过（r 是带 dl_tab=1 的列表片段）就不再动
+                    if (tabOf(r) == 1) return@runCatching
+                    val repl = listCls!!.getConstructor().newInstance()
+                    val args = android.os.Bundle().apply { putInt(ARG_TAB, 1) }
+                    Class.forName("androidx.fragment.app.Fragment", false, cl)
+                        .getMethod("setArguments", android.os.Bundle::class.java).invoke(repl, args)
+                    Trace.log("page1 getItem fallback: ${(r as Any).javaClass.simpleName} -> ${listCls.simpleName}(dl_tab=1)")
+                    return@intercept repl
+                }.onFailure { Trace.log("page1 getItem fallback FAIL: $it") }
+                r
+            }
+            Trace.log("page1 getItem hook installed (${adapterCls.simpleName}.${getItem.name})")
+        }.onFailure { Trace.log("page1 getItem hook FAIL: $it") }
+
         // 列表提交入口：按 dl_tab 只保留本页分区，并摘除重复副标题条与「查看更多」收拢表头。
         // 提交的两个分区列表是宿主共享实例（126.03.24 为静态字段），必须复制后再改。
         val submits = HostResolvers.listSubmitMethods(cl)
@@ -388,21 +434,29 @@ object SplitPageHooks {
                 if (!splitEnabled()) return@intercept chain.proceed()
                 val args = chain.getArgs().toMutableList()
                 // 返回 true 表示已按 dl_tab 换好分区列表
-                val replaced = runCatching {
-                    val tab = tabOf(args.getOrNull(0))
-                    val first = args.getOrNull(1) as? List<*>
-                    val second = args.getOrNull(2) as? List<*>
-                    if (first == null || second == null) false
-                    else {
-                        // 文案必须在触发时刻读：install 时宿主 Context 可能还没就绪（GlobalApplication.j() 返回 null）
-                        val sectionTitles = sectionTitles(cl)
-                        val keepDownloading = tab == 0
-                        val filtered = ArrayList(trimSection(if (keepDownloading) first else second, sectionTitles))
-                        args[1] = if (keepDownloading) filtered else ArrayList<Any?>()
-                        args[2] = if (keepDownloading) ArrayList<Any?>() else filtered
-                        true
-                    }
-                }.onFailure { Trace.log("section filter FAIL: $it") }.getOrDefault(false)
+                    val replaced = runCatching {
+                        val tab = tabOf(args.getOrNull(0))
+                        val first = args.getOrNull(1) as? List<*>
+                        val second = args.getOrNull(2) as? List<*>
+                        if (first == null || second == null) {
+                            Trace.log("section filter: list args not List (first=${args.getOrNull(1)?.javaClass?.name})")
+                            false
+                        } else {
+                            // 文案必须在触发时刻读：install 时宿主 Context 可能还没就绪（GlobalApplication.j() 返回 null）
+                            val sectionTitles = sectionTitles(cl)
+                            val keepDownloading = tab == 0
+                            val filtered = ArrayList(trimSection(if (keepDownloading) first else second, sectionTitles))
+                            args[1] = if (keepDownloading) filtered else ArrayList<Any?>()
+                            args[2] = if (keepDownloading) ArrayList<Any?>() else filtered
+                            if (sectionLogged.compareAndSet(false, true)) {
+                                Trace.log(
+                                    "section filter applied: tab=$tab titles=$sectionTitles " +
+                                        "kept=${filtered.size} dropFirst=${first.size} dropSecond=${second.size}",
+                                )
+                            }
+                            true
+                        }
+                    }.onFailure { Trace.log("section filter FAIL: $it") }.getOrDefault(false)
                 if (replaced) chain.proceed(args.toTypedArray()) else chain.proceed()
             }
             Trace.log("section filter hook installed (${m.declaringClass.name}.${m.name})")

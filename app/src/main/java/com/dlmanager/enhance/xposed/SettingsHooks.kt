@@ -56,8 +56,7 @@ object SettingsHooks {
         "com.android.providers.downloads.ui.activity.InfoFlowSettingActivity"
 
     fun install(api: XposedInterface, cl: ClassLoader) {
-        runCatching { Trace.setEnabled(AbdmSettings.load().debugLog) }
-            .onFailure { Trace.log("trace init FAIL: $it") }
+        // 日志开关由 Trace 惰性读取（install 阶段宿主 Application 往往未就绪）
         Trace.log("MODULE BUILD=20261201-resolver SettingsHooks.install begin")
         runCatching { hookModuleSwitchRows(api, cl) }
             .onFailure { Trace.log("switch row hook FAIL", it) }
@@ -515,6 +514,16 @@ object SettingsHooks {
             SplitPageHooks.invalidateSplitCache()
         }
 
+        // 调试日志开关：模块通用设置（与引擎无关，常驻显示）
+        addCheckBox(
+            fragment, cl, "pref_abdm_debug_log", "调试日志",
+            "写入新建下载存储目录下的 dlmanager_enhance.log",
+            v.debugLog, container = general,
+        ) { on ->
+            Trace.setEnabled(on)
+            AbdmSettings.update { it.debugLog = on }
+        }
+
         // ③ 下载线程数 / 最大并发下载数：隐藏宿主原位条目，改到 AB 分组内重建
         for (k in listOf(KEY_PREF_INFO_WIFI, KEY_PREF_RANK)) {
             runCatching {
@@ -536,15 +545,6 @@ object SettingsHooks {
         addNumberItem(fragment, cl, "pref_abdm_min_part", "最小分段大小", v.minPartKb.toLong(), 1, 2097152, "KiB", container = abdm) { n -> AbdmSettings.update { it.minPartKb = n.toInt() } }
         addNumberItem(fragment, cl, "pref_abdm_speed_limit", "全局限速", v.speedLimitMbps, 0, Long.MAX_VALUE / (1024L * 1024), "MiB/s（0 为不限）", container = abdm) { n -> AbdmSettings.update { it.speedLimitMbps = n } }
         addNumberItem(fragment, cl, "pref_abdm_retry", "失败重试次数", v.retry.toLong(), 0, 1024, "次", container = abdm) { n -> AbdmSettings.update { it.retry = n.toInt() } }
-
-        addCheckBox(
-            fragment, cl, "pref_abdm_debug_log", "调试日志",
-            "写入新建下载存储目录下的 dlmanager_enhance.log",
-            v.debugLog, container = abdm,
-        ) { on ->
-            Trace.setEnabled(on)
-            AbdmSettings.update { it.debugLog = on }
-        }
 
         // ⑤ 未选用 AB 引擎时隐藏整个 AB 分组（通用分组里的分离开关保留）
         runCatching {

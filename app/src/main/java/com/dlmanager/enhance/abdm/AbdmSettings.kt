@@ -35,7 +35,7 @@ object AbdmSettings {
         var retry: Int = 3,
         var maxConcurrent: Int = 3,
         var sparse: Boolean = true,
-        var debugLog: Boolean = true,
+        var debugLog: Boolean = false,
         var downloadDir: String = "",
     )
 
@@ -104,7 +104,7 @@ object AbdmSettings {
             retry = (p.getProperty("retry")?.toIntOrNull() ?: 3).coerceIn(0, 1024),
             maxConcurrent = (p.getProperty("max_concurrent")?.toIntOrNull() ?: 3).coerceAtLeast(0),
             sparse = p.getProperty("sparse")?.toBooleanStrictOrNull() ?: true,
-            debugLog = p.getProperty("debug_log")?.toBooleanStrictOrNull() ?: true,
+            debugLog = p.getProperty("debug_log")?.toBooleanStrictOrNull() ?: false,
             downloadDir = p.getProperty("download_dir") ?: "",
         )
     }

@@ -9,8 +9,13 @@ import java.util.Locale
 /**
  * 模块调试日志。
  *
- * 开关默认打开，日志写入「新建下载存储目录」下的 dlmanager_enhance.log。
- * 同时输出到 logcat，tag = DLM；关闭后不写调试日志。
+ * 开关由「模块设置 → 通用 → 调试日志」控制（存于 provider 私有配置 `debug_log`），默认关闭。
+ * 开启时写「新建下载存储目录」下的 dlmanager_enhance.log，同时输出 logcat（tag = DLM）。
+ *
+ * 注意：hook 安装阶段宿主 Application 往往还没就绪，`AbdmSettings.load()` 会抛
+ * 「Host application not ready」。因此这里不在 install 时一次性取值（那时必然失败、
+ * 只能退回默认值，开关就成了摆设），而是**惰性读取**：第一次真正要写日志时读配置，
+ * 读到之后缓存；设置页切换开关时用 [setEnabled] 立即覆盖缓存。
  */
 object Trace {
     private const val TAG = "DLM"
@@ -20,19 +25,41 @@ object Trace {
 
     private val fmt = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
 
+    /** null = 尚未读到配置（下次写日志时再读） */
     @Volatile
-    private var enabled = true
+    private var enabled: Boolean? = null
+    /** 配置读取时间：带 TTL，便于另一进程改开关后本进程跟上 */
+    @Volatile
+    private var readAt = 0L
+    private const val TTL_MS = 3000L
 
     fun setEnabled(value: Boolean) {
         enabled = value
+        readAt = System.currentTimeMillis()
         Log.i(TAG, "trace enabled=$value")
         if (value) log("---- trace enabled ----")
     }
 
-    fun isEnabled(): Boolean = enabled
+    fun isEnabled(): Boolean = resolveEnabled()
+
+    private fun resolveEnabled(): Boolean {
+        val now = System.currentTimeMillis()
+        enabled?.let { if (now - readAt < TTL_MS) return it }
+        // 宿主 Application 未就绪时 load() 会抛异常；此时保持关闭并稍后重试，
+        // 绝不把「读不到」当成「已开启」。
+        val value = runCatching { com.dlmanager.enhance.abdm.AbdmSettings.load().debugLog }
+        if (value.isFailure) {
+            Log.i(TAG, "trace: settings unavailable (${value.exceptionOrNull()?.javaClass?.simpleName}), keep ${enabled ?: false}")
+            return enabled ?: false
+        }
+        val v = value.getOrNull() ?: false
+        enabled = v
+        readAt = now
+        return v
+    }
 
     fun log(msg: String) {
-        if (!enabled) return
+        if (!resolveEnabled()) return
         Log.i(TAG, msg)
         runCatching {
             val f = File(logDir(), LOG_NAME)
@@ -44,10 +71,23 @@ object Trace {
     }
 
     /** 存储目录只在宿主就绪后读取；未就绪时先用默认下载目录，不刷堆栈 */
-    private fun logDir(): String = runCatching {
-        val configured = com.dlmanager.enhance.abdm.AbdmSettings.load().downloadDir.trim()
-        if (configured.startsWith("/")) configured else DEFAULT_DIR
-    }.getOrDefault(DEFAULT_DIR)
+    @Volatile
+    private var cachedDir: String? = null
+    @Volatile
+    private var cachedDirAt = 0L
+    private const val DIR_TTL_MS = 30_000L
+
+    private fun logDir(): String {
+        val now = System.currentTimeMillis()
+        cachedDir?.let { if (now - cachedDirAt < DIR_TTL_MS) return it }
+        val dir = runCatching {
+            val configured = com.dlmanager.enhance.abdm.AbdmSettings.load().downloadDir.trim()
+            if (configured.startsWith("/")) configured else DEFAULT_DIR
+        }.getOrDefault(cachedDir ?: DEFAULT_DIR)
+        cachedDir = dir
+        cachedDirAt = now
+        return dir
+    }
 
     fun log(msg: String, t: Throwable) {
         log("$msg\n${Log.getStackTraceString(t)}")

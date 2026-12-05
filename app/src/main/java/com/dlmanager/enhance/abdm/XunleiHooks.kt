@@ -74,9 +74,7 @@ object XunleiHooks {
         }.getOrDefault(-1L)
 
     fun install(api: XposedInterface, cl: ClassLoader) {
-        runCatching {
-            com.dlmanager.enhance.xposed.Trace.setEnabled(AbdmSettings.load().debugLog)
-        }
+        // 日志开关由 Trace 惰性读取（install 阶段宿主 Application 往往未就绪）
         com.dlmanager.enhance.xposed.Trace.log("MODULE BUILD=20261202-caller-split XunleiHooks.install begin")
         val app = currentApplication()
         if (app != null) {
