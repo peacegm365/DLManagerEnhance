@@ -83,6 +83,17 @@ object NewDownloadHooks {
             }
             null
         }
+        val submit = cls.getDeclaredMethod("l")
+        api.hook(submit).intercept { chain ->
+            val act = chain.getThisObject() as Activity
+            val input = act.resources.getIdentifier("new_task_edit", "id", act.packageName)
+            val url = act.findViewById<EditText>(input)?.text?.toString()?.trim().orEmpty()
+            if (!url.startsWith("sftp://", true) || !com.dlmanager.enhance.engine.Settings.load().enabled) {
+                return@intercept chain.proceed()
+            }
+            onConfirm(act, cl, url, fileNameFromUrl(url))
+            null
+        }
         Trace.log("new download activity hook installed (NewDownloadTaskActivity.onCreate)")
     }
     /**
@@ -300,7 +311,7 @@ private fun showConfirmDialog(act: Activity, cl: ClassLoader, url: String) {
     }
     /** 从 URL 推断文件名（取 path 最后一段，去 query） */
     private fun fileNameFromUrl(url: String): String = runCatching {
-        val fromHeader = com.dlmanager.enhance.abdm.DownloadName.fromUrl(url)
+        val fromHeader = com.dlmanager.enhance.engine.Names.fromUrl(url)
         val path = android.net.Uri.parse(url).path ?: url
         val name = path.substringAfterLast('/').substringBefore('?')
         fromHeader ?: name.ifBlank { "下载文件" }
@@ -319,8 +330,10 @@ private fun showConfirmDialog(act: Activity, cl: ClassLoader, url: String) {
                 conn.connect()
                 size = conn.contentLengthLong
                 val header = conn.getHeaderField("Content-Disposition")
-                val candidate = header?.let { ir.amirab.downloader.connection.response.headers.extractFileNameFromContentDisposition(it) }
-                serverName = candidate?.takeIf { it == java.io.File(it).name && ir.amirab.util.FileNameValidator.isValidFileName(it) }
+                val candidate = header?.let { com.dlmanager.enhance.engine.Names.fromContentDisposition(it) }
+                serverName = candidate?.takeIf {
+                    it == java.io.File(it).name && com.dlmanager.enhance.engine.Names.isValid(it)
+                }
                 conn.disconnect()
             }.onFailure { Trace.log("fetchFileSize FAIL: $it") }
             onResult(size, serverName)
@@ -373,7 +386,10 @@ private fun showConfirmDialog(act: Activity, cl: ClassLoader, url: String) {
         val uriCls = Class.forName("android.net.Uri", false, cl)
         val uri = uriCls.getMethod("parse", String::class.java).invoke(null, url)
         val reqCls = Class.forName("com.xiaomi.android.app.downloadmanager.MiuiDownloadManager\$Request", false, cl)
-        val req = reqCls.getConstructor(uriCls).newInstance(uri)
+        val req = if (url.startsWith("sftp://", true)) {
+            // Xiaomi's URI constructor rejects SFTP; its string constructor preserves it.
+            reqCls.getDeclaredConstructor(String::class.java).apply { isAccessible = true }.newInstance(url)
+        } else reqCls.getConstructor(uriCls).newInstance(uri)
         reqCls.getMethod("allowScanningByMediaScanner").invoke(req)
         reqCls.getMethod("setNotificationVisibility", Int::class.javaPrimitiveType).invoke(req, 1)
         // setExtra("download_from=1") —— 对齐 A0/h.b(1, callingPkg) 的 download_from=1 段

@@ -32,6 +32,8 @@ object Trace {
     @Volatile
     private var readAt = 0L
     private const val TTL_MS = 3000L
+    /** 读不到配置时的重试间隔（宿主 Application 未就绪阶段） */
+    private const val UNAVAILABLE_RETRY_MS = 300L
 
     fun setEnabled(value: Boolean) {
         enabled = value
@@ -45,11 +47,14 @@ object Trace {
     private fun resolveEnabled(): Boolean {
         val now = System.currentTimeMillis()
         enabled?.let { if (now - readAt < TTL_MS) return it }
-        // 宿主 Application 未就绪时 load() 会抛异常；此时保持关闭并稍后重试，
-        // 绝不把「读不到」当成「已开启」。
-        val value = runCatching { com.dlmanager.enhance.abdm.AbdmSettings.load().debugLog }
+        // 宿主 Application 未就绪时读取私有配置会抛异常；此时保持关闭并稍后重试，
+        // 绝不把「读不到」当成「已开启」。失败时缩短重试间隔，避免长时间卡在旧值。
+        val value = runCatching { com.dlmanager.enhance.engine.Settings.load().debugLog }
         if (value.isFailure) {
-            Log.i(TAG, "trace: settings unavailable (${value.exceptionOrNull()?.javaClass?.simpleName}), keep ${enabled ?: false}")
+            if (readAt == 0L) {
+                Log.i(TAG, "trace: settings unavailable (${value.exceptionOrNull()?.javaClass?.simpleName}), retry later")
+            }
+            readAt = now - TTL_MS + UNAVAILABLE_RETRY_MS
             return enabled ?: false
         }
         val v = value.getOrNull() ?: false
@@ -81,7 +86,7 @@ object Trace {
         val now = System.currentTimeMillis()
         cachedDir?.let { if (now - cachedDirAt < DIR_TTL_MS) return it }
         val dir = runCatching {
-            val configured = com.dlmanager.enhance.abdm.AbdmSettings.load().downloadDir.trim()
+            val configured = com.dlmanager.enhance.engine.Settings.load().downloadDir.trim()
             if (configured.startsWith("/")) configured else DEFAULT_DIR
         }.getOrDefault(cachedDir ?: DEFAULT_DIR)
         cachedDir = dir

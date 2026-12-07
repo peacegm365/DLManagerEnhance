@@ -75,8 +75,8 @@ object LocalNameHooks {
 
             val after = title.get(obj) as? String
             val source = url.get(obj) as? String
-            if (!after.isNullOrBlank() && com.dlmanager.enhance.abdm.DownloadName.isGenerated(after) && source != null) {
-                com.dlmanager.enhance.abdm.DownloadName.fromUrl(source)?.let { title.set(obj, it) }
+            if (!after.isNullOrBlank() && com.dlmanager.enhance.engine.Names.isGenerated(after) && source != null) {
+                com.dlmanager.enhance.engine.Names.fromUrl(source)?.let { title.set(obj, it) }
             }
             if (after.isNullOrBlank()) {
                 val fallback = local?.substringAfterLast('/')?.takeIf { it.isNotBlank() }

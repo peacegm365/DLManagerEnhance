@@ -1,0 +1,114 @@
+# Local editors, IDEs, and OS metadata
+*~
+*.swp
+*.swo
+*.orig
+*.rej
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Python developer tools
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local build trees
+build/
+build-*/
+cmake-build-*/
+out/
+dist/
+_build/
+*-out/
+
+# CMake, Ninja, CTest, and CPack outputs
+CMakeCache.txt
+CMakeFiles/
+CTestTestfile.cmake
+DartConfiguration.tcl
+Testing/
+cmake_install.cmake
+install_manifest.txt
+build.ninja
+.ninja_deps
+.ninja_log
+compile_commands.json
+CPackConfig.cmake
+CPackSourceConfig.cmake
+_CPack_Packages/
+
+# Compiler and linker outputs
+*.a
+*.dll
+*.dylib
+*.exe
+*.ilk
+*.lib
+*.o
+*.obj
+*.pdb
+*.so
+*.so.*
+*.dSYM/
+
+# Generated project binaries and metadata
+/aria2-next
+/src/aria2-next
+/src/libaria2.pc
+/src/includes/aria2/aria2.h
+
+# Documentation outputs
+/aria2c.1
+/aria2c.1.html
+/docs/manual/**/conf.py
+/docs/manual/**/input
+/third_party/wslay/docs/man/
+
+# Tests and runtime side effects
+/tests/*.log
+/tests/*.trs
+test_outdir/
+*.aria2
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite-journal
+*.sqlite-shm
+*.sqlite-wal
+*.media-partial
+/caddy/
+
+# Release and packaging outputs
+*.tar
+*.tar.*
+*.zip
+*.7z
+*.dmg
+*.pkg
+*.msi
+*.deb
+*.rpm
+
+# Coverage, profiling, and local analysis indexes
+*.gcda
+*.gcno
+*.gcov
+*.lcov
+*.profraw
+*.profdata
+coverage/
+htmlcov/
+tags
+TAGS
+GPATH
+GRTAGS
+GTAGS
+cscope.*
+
+# Local issue analysis exports
+github-open-issues/

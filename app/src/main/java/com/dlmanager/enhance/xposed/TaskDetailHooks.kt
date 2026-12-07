@@ -76,7 +76,7 @@ object TaskDetailHooks {
                     }
                     panel.bind(id)
                 }.onFailure { Trace.log("part panel injection failed", it) }
-                Trace.log("task detail bind taskId=$taskId method=${m.name} cls=${task?.javaClass?.name}")
+                android.util.Log.i("DLM-Detail", "bind taskId=$taskId panel-injected")
                 r
             }
             Trace.log("task detail bind hook installed (${actCls.simpleName}.${m.name})")

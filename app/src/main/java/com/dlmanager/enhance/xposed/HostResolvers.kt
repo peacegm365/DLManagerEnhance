@@ -56,15 +56,19 @@ object HostResolvers {
 
     private fun createBridge() {
         loadNative()
+        // 无条件日志：DexKit 决定一批 hook 的生死，装到哪、成没成必须可观测
+        android.util.Log.i("DLM-DexKit", "createBridge paths=$apkPaths")
         for (p in apkPaths) {
             val t0 = System.currentTimeMillis()
             runCatching { DexKitBridge.create(p) }.onSuccess {
                 bridge = it
-                Trace.log("DexKit bridge created: $p (${System.currentTimeMillis() - t0}ms)")
+                android.util.Log.i("DLM-DexKit", "bridge created: $p (${System.currentTimeMillis() - t0}ms)")
                 return
-            }.onFailure { Trace.log("DexKit create FAIL ($p): $it") }
+            }.onFailure {
+                android.util.Log.e("DLM-DexKit", "bridge create FAIL ($p)", it)
+            }
         }
-        if (bridge == null) Trace.log("DexKit unavailable — signature-only fallback")
+        if (bridge == null) android.util.Log.e("DLM-DexKit", "NO bridge — signature-only fallback")
     }
 
     /**
@@ -124,12 +128,50 @@ object HostResolvers {
 
     private fun loadNative() {
         if (nativeReady) return
-        // dexkit 的 libdexkit.so 由 AAR 打进模块 apk 的 jni/ 目录，模块 ClassLoader 能直接 loadLibrary
-        runCatching { System.loadLibrary("dexkit") }
-            .onFailure { Trace.log("dexkit loadLibrary FAIL: $it") }
-        nativeReady = runCatching { Class.forName("org.luckypray.dexkit.DexKitBridge") }.isSuccess
-        Trace.log("dexkit native loaded=$nativeReady")
+        // 宿主进程里模块代码由 LspModuleClassLoader 加载（dex 在内存里），
+        // 其 nativeLibraryDirectories 是 base.apk!/lib/arm64-v8a 这种 zip 路径，
+        // System.loadLibrary 必然 UnsatisfiedLinkError；createPackageContext 又会在
+        // handleBindApplication 阶段触发 ClassLoader 重入被框架拦截。
+        // 唯一可靠做法：从 classloader 描述里解析模块 APK 路径，再用同级提取目录
+        // /data/app/<pkg>-xxx/lib/arm64/libdexkit.so 的绝对路径加载。
+        val apk = moduleApkFile()
+        val so = apk?.parentFile?.let { parent ->
+            listOf("arm64", "arm64-v8a")
+                .map { File(parent, "lib/$it/libdexkit.so") }
+                .firstOrNull { it.exists() }
+        }
+        var loaded = false
+        if (so != null) {
+            loaded = runCatching { System.load(so.absolutePath); true }
+                .onFailure { android.util.Log.e("DLM-DexKit", "System.load FAIL ${so.absolutePath}", it) }
+                .getOrDefault(false)
+        }
+        if (!loaded) {
+            // 兜底：模块自身进程（未来若加独立设置入口）走标准 loadLibrary
+            loaded = runCatching { System.loadLibrary("dexkit"); true }
+                .onFailure { android.util.Log.e("DLM-DexKit", "loadLibrary FAIL: ${it.message}") }
+                .getOrDefault(false)
+        }
+        // nativeReady 必须以「真正 load 成功」为准；类存在不代表 JNI 已注册
+        nativeReady = loaded && runCatching { Class.forName("org.luckypray.dexkit.DexKitBridge") }.isSuccess
+        android.util.Log.i("DLM-DexKit", "native loaded=$nativeReady so=${so?.absolutePath}")
     }
+
+    /**
+     * 模块自己的 base.apk。LspModuleClassLoader 的 toString 形如
+     * `LspModuleClassLoader[module=/data/app/~~x/<pkg>-y/base.apk, p1[DexPathList[...]]]`，
+     * dex 全在内存（InMemoryDexFile），dexElements 里没有路径，所以从 toString 解析。
+     */
+    private fun moduleApkFile(): File? {
+        val cl = moduleLoader() ?: return null
+        return runCatching {
+            Regex("module=(\\S+?\\.apk)").find(cl.toString())?.groupValues?.get(1)
+                ?.let(::File)?.takeIf { it.isFile }
+        }.getOrNull()
+    }
+
+    private fun moduleLoader(): ClassLoader = HostResolvers::class.java.classLoader
+        ?: ClassLoader.getSystemClassLoader()
 
     fun close() {
         runCatching { bridge?.close() }
@@ -272,8 +314,10 @@ object HostResolvers {
     ).firstOrNull { it.parameterTypes[1] == String::class.java }
 
     /**
-     * 设置页装配方法（126.07=`J0.j.z1()` / 126.03.24=`I0.j.p1()`）：
-     * 类内唯一「private 无参 void 且体内同时出现 pref_info_flow 与 pref_category_one」。
+     * 设置页装配方法：**只**用「体内同时出现 pref_info_flow 与 pref_category_one 的 private 无参 void」定位。
+     *
+     * 绝不用方法名兜底：本版本 J0.j 里的 `z1()` 属于模块设置页 J0.m、`p1()` 是跳转模块设置页的点击方法，
+     * 按名字取会挂错目标（现象：点「模块设置」才出现引擎选择等条目）。
      */
     fun settingsSetupMethod(cls: Class<*>, cl: ClassLoader): Method? = cached("settingsSetup:${cls.name}") {
         val data = runCatching { bridge?.getClassData(cls) }.getOrNull()
@@ -282,10 +326,7 @@ object HostResolvers {
             MethodMatcher.create().paramCount(0).returnType("void").modifiers(Modifier.PRIVATE)
                 .usingStrings(listOf("pref_info_flow", "pref_category_one")),
             cl, "settingsSetup",
-        ).firstOrNull() ?: cls.declaredMethods.firstOrNull {
-            Modifier.isPrivate(it.modifiers) && it.parameterTypes.isEmpty() && it.returnType == Void.TYPE &&
-                it.name in listOf("z1", "p1")
-        }?.apply { isAccessible = true }
+        ).firstOrNull()
     }
 
     /** 生命周期方法名两版本都不混淆（onResume / onStart） */
@@ -547,23 +588,26 @@ object HostResolvers {
      * 宿主自己实现的回调接口名混淆，但 `VideoEntranceRespose` 与参数形状稳定。
      */
     fun listSubmitMethods(cl: ClassLoader): List<Method> = cached("listSubmitMethods") {
-        // 参数必须按位置给出（null = 任意类型）：`addParamType` 只会从第一个参数开始匹配。
-        val shape = listOf(null, "java.util.List", "java.util.List", null, null, null, VIDEO_DTO)
-        val hits = methods(
-            MethodMatcher.create().paramCount(7).returnType("void").paramTypes(shape), cl, label = "listSubmit",
-        )
-        if (hits.isNotEmpty()) return@cached hits
-        // 版本漂移时 `VideoEntranceRespose` 的包名可能变化：放宽最后一参，
-        // 只按「两个 List 分区 + 末参是 DTO 对象」识别，再用已解析的任务模型复核。
+        // 只按「7 参数 + 返回 void」交给 DexKit 搜，参数类型用反射校验。
+        // 不能用 paramTypes(listOf(null, ...))：DexKit 的 paramTypes 不接受 null 占位，
+        // 传进去会 0 命中（这是「列表提交入口 0 个」的直接原因）。
         val model = taskModel(cl)
-        methods(
-            MethodMatcher.create().paramCount(7).returnType("void")
-                .paramTypes(listOf(null, "java.util.List", "java.util.List", null, null, null, null)),
-            cl, label = "listSubmit.loose",
-        ).filter {
-            it.parameterTypes[1] == List::class.java && it.parameterTypes[2] == List::class.java &&
-                (if (model != null) it.parameterTypes[6] == model else it.parameterTypes[6].name == VIDEO_DTO)
+        val candidates = methods(
+            MethodMatcher.create().paramCount(7).returnType("void"),
+            cl, label = "listSubmit",
+        )
+        android.util.Log.i("DLM-Split", "listSubmit dexkit candidates=${candidates.size}")
+        val hits = candidates.filter { m ->
+            val p = m.parameterTypes
+            // 反编译实测：g0(n, List<K0.b>, List<K0.b>, List<AdAppInfo>, C0714a, List<AdAppInfo>, VideoEntranceRespose)
+            // 末参是视频 DTO，不是任务卡模型；任务卡模型是第 2/3 参的元素类型
+            p[1] == List::class.java && p[2] == List::class.java && p[6].name == VIDEO_DTO
         }
+        android.util.Log.i(
+            "DLM-Split",
+            "listSubmit candidates=${candidates.map { "${it.declaringClass.name}.${it.name}" }} hits=${hits.map { "${it.declaringClass.name}.${it.name}" }}",
+        )
+        hits
     } ?: emptyList()
 
     // ------------------------------------------------------------------

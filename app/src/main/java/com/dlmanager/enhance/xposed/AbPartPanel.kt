@@ -13,21 +13,24 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import com.dlmanager.enhance.engine.Settings
 
 /**
- * 任务详情页的多线程分段进度面板。
+ * 任务详情页的 aria2-next 状态面板。
  *
- * 承载组件用宿主的 miuix 进度条（`miuix.androidbasewidget.widget.ProgressBar`，反射创建，
- * 因为模块编译期没有宿主类；取不到时回退系统 ProgressBar），视觉跟随 miuix/AB：
+ * 承载组件用宿主的 miuix 进度条（反射创建），视觉跟随宿主：
  *   一整条圆角槽，段内按字节数占宽、按已下载比例填充，颜色 = 连接中黄 / 下载中蓝 / 已完成绿 / 失败红。
- * 粗细用 miuix 默认 6dp。
  *
- * 暂停后未完成段状态会变成 Idle(0)，但已下载量仍在 —— 仍按 current 比例显示，不再整段消失。
- * 数据来自 provider 的分段快照（content://downloads 的 parts 调用），UI 进程不直接读文件。
+ * 数据全部来自 provider 进程的引擎快照（content://downloads 的 parts / stats 调用）：
+ * - parts：分段进度（分段游标、状态、活跃连接数）
+ * - stats：aria2-next 统计（状态 / 总大小 / 已下载 / 速度 / 连接数 / 是否支持 Range / 错误信息）
+ *
+ * 「读不到」一律渲染为「—」并隐藏整块面板，不编造数据。
  */
 class AbPartPanel(context: Context) : LinearLayout(context) {
     private val handler = Handler(Looper.getMainLooper())
@@ -37,6 +40,7 @@ class AbPartPanel(context: Context) : LinearLayout(context) {
     private var inFlight = false
     private val density = resources.displayMetrics.density
     private val barHeight = (4 * density).toInt()
+
     private val label = TextView(context).apply {
         textSize = 13f
         setTextColor(Color.GRAY)
@@ -61,16 +65,17 @@ class AbPartPanel(context: Context) : LinearLayout(context) {
                 val id = hostId
                 val gen = generation
                 worker.execute {
-                    val result = runCatching {
-                        context.contentResolver.call(
-                            Uri.parse("content://downloads"),
-                            "com.dlmanager.enhance.abdm.settings.v1", "parts",
-                            Bundle().apply { putLong("host_id", id) }
-                        )
+                    val uri = Uri.parse("content://downloads")
+                    val method = "com.dlmanager.enhance.engine.settings.v1"
+                    val parts = runCatching {
+                        context.contentResolver.call(uri, method, "parts", Bundle().apply { putLong("host_id", id) })
                     }.onFailure { Trace.log("part panel read failed", it) }.getOrNull()
+                    val stats = runCatching {
+                        context.contentResolver.call(uri, method, "stats", Bundle().apply { putLong("host_id", id) })
+                    }.onFailure { Trace.log("stats panel read failed", it) }.getOrNull()
                     handler.post {
                         inFlight = false
-                        if (gen == generation && id == hostId && isAttachedToWindow) update(result)
+                        if (gen == generation && id == hostId && isAttachedToWindow) update(parts, stats)
                     }
                 }
             }
@@ -112,25 +117,87 @@ class AbPartPanel(context: Context) : LinearLayout(context) {
         handler.removeCallbacks(tick); generation++; super.onDetachedFromWindow()
     }
 
-    private fun update(b: Bundle?) {
-        if (b?.getBoolean("found") != true) { visibility = GONE; return }
-        val starts = b.getLongArray("starts") ?: longArrayOf()
-        val ends = b.getLongArray("ends") ?: longArrayOf()
-        val currents = b.getLongArray("currents") ?: longArrayOf()
-        val statuses = b.getIntArray("statuses") ?: intArrayOf()
+    private fun update(parts: Bundle?, stats: Bundle?) {
+        val files = parts?.getStringArray("metalink_files")
+        if (!files.isNullOrEmpty()) {
+            label.text = files.joinToString("\n", prefix = "Metalink 文件：\n")
+            bar.visibility = GONE
+            visibility = VISIBLE
+            return
+        }
+        val duration = parts?.getLong("duration") ?: 0L
+        val finalizing = parts?.getBoolean("finalizing") == true
+        if (parts != null && (duration > 0 || finalizing)) {
+            val progress = if (duration > 0) {
+                val elapsed = android.text.format.DateUtils.formatElapsedTime(parts.getLong("completed_duration") / 1000)
+                val total = android.text.format.DateUtils.formatElapsedTime(duration / 1000)
+                "视频进度：$elapsed / $total"
+            } else ""
+            label.text = if (finalizing) {
+                if (progress.isEmpty()) "正在合成视频" else "$progress · 正在合成视频"
+            } else progress
+            bar.visibility = GONE
+            visibility = VISIBLE
+            return
+        }
+        if (parts?.getBoolean("found") != true) { visibility = GONE; return }
+        val starts = parts.getLongArray("starts") ?: longArrayOf()
+        val ends = parts.getLongArray("ends") ?: longArrayOf()
+        val currents = parts.getLongArray("currents") ?: longArrayOf()
+        val statuses = parts.getIntArray("statuses") ?: intArrayOf()
         if (starts.size != ends.size || starts.size != currents.size || starts.size != statuses.size) {
             visibility = GONE; return
         }
+        bar.visibility = VISIBLE
         visibility = VISIBLE
-        b.getString("display_name")?.let { displayName ->
+        parts.getString("display_name")?.let { displayName ->
             val activity = context as? android.app.Activity
             val titleId = resources.getIdentifier("task_name", "id", context.packageName)
             activity?.findViewById<TextView>(titleId)?.text = displayName
         }
-        val completed = b.getBoolean("completed")
-        label.text = "线程：${b.getInt("active")} 活跃 / ${b.getInt("configured")} 设置 · ${starts.size} 分段"
+        val completed = parts.getBoolean("completed")
+        label.text = "线程：${parts.getInt("active")} 活跃 / ${parts.getInt("configured")} 设置 · ${starts.size} 分段"
         partsDrawable.setData(starts, ends, currents, statuses, completed)
         (bar as? ProgressBar)?.invalidate()
+        renderStats(stats, completed)
+    }
+
+    /** 上方线程行的数值改用引擎真实连接数（aria2 tellStatus.connections） */
+
+    private fun renderStats(stats: Bundle?, completed: Boolean) {
+        // 宿主详情页已有大小/速度/状态；线程行的数值改用引擎真实连接数，其余不重复显示
+        val active = stats?.getInt("connections", -1) ?: -1
+        val configured = stats?.getInt("configured", -1) ?: -1
+        if (active >= 0 && configured >= 0) {
+            label.text = "线程：$active 活跃 / $configured 设置"
+        }
+    }
+
+    /** 一行两个 key/value；value 用主色，key 用灰色（当前未使用，保留结构以便后续扩展） */
+    private fun row(k1: String, v1: String, k2: String?, v2: String?): LinearLayout {
+        val ctx = context
+        val rowView = LinearLayout(ctx).apply { orientation = HORIZONTAL }
+        fun cell(k: String, v: String): LinearLayout {
+            val keyView = TextView(ctx).apply {
+                textSize = 12f; setTextColor(Color.GRAY); text = "$k  "
+            }
+            val valueView = TextView(ctx).apply {
+                textSize = 12f; setTextColor(0xFF444444.toInt())
+                text = v; maxLines = 1
+                setSingleLine(true); ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+            }
+            return LinearLayout(ctx).apply {
+                orientation = HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                addView(keyView); addView(valueView)
+            }
+        }
+        rowView.addView(cell(k1, v1), LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        if (k2 != null && v2 != null) {
+            rowView.addView(cell(k2, v2), LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        } else {
+            rowView.addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f))
+        }
+        return rowView
     }
 
     /** 一整条圆角槽 + 按字节占宽、按比例填充的多段前景；圆角由外层 clip 统一裁出，段间无割裂。 */
@@ -150,12 +217,10 @@ class AbPartPanel(context: Context) : LinearLayout(context) {
             val b = bounds
             if (b.isEmpty) return
             val r = b.height() / 2f
-            // 整条背景槽（miuix secondaryContainer 近似色）
             paint.color = BG
             canvas.drawRoundRect(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.bottom.toFloat(), r, r, paint)
             if (starts.isEmpty()) return
 
-            // 用整条圆角裁剪，段内画直角即可，首尾自然成圆角、段间无缺口
             clip.reset()
             clip.addRoundRect(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.bottom.toFloat(), r, r, Path.Direction.CW)
             canvas.save()
@@ -174,7 +239,6 @@ class AbPartPanel(context: Context) : LinearLayout(context) {
                     consumed += lengths[i]
                     val right = b.left + (span * consumed / total).toFloat()
                     val len = lengths[i]
-                    // 比例只由已下载量决定，状态只决定颜色：暂停(Idle=0)也照常按比例显示，不再消失
                     val fraction = if (completed || states[i] == STATUS_DONE) 1f
                                    else if (len > 0) ((currents[i] - starts[i]).toFloat() / len).coerceIn(0f, 1f)
                                    else 0f

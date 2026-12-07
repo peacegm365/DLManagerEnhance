@@ -1,6 +1,6 @@
 package com.dlmanager.enhance.xposed
 
-import com.dlmanager.enhance.abdm.AbdmSettings
+import com.dlmanager.enhance.engine.Settings
 import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Field
 import java.util.ArrayList
@@ -36,7 +36,7 @@ object SplitPageHooks {
     private fun splitEnabled(): Boolean {
         val now = System.currentTimeMillis()
         if (now - splitReadAt > 2000L || !splitInitialized) {
-            splitOn = runCatching { AbdmSettings.load().splitPages }.getOrDefault(true)
+            splitOn = runCatching { com.dlmanager.enhance.engine.Settings.load().splitPages }.getOrDefault(true)
             splitReadAt = now
             splitInitialized = true
         }
@@ -425,6 +425,8 @@ object SplitPageHooks {
         // 列表提交入口：按 dl_tab 只保留本页分区，并摘除重复副标题条与「查看更多」收拢表头。
         // 提交的两个分区列表是宿主共享实例（126.03.24 为静态字段），必须复制后再改。
         val submits = HostResolvers.listSubmitMethods(cl)
+        // 关键解析结论无条件打 logcat（调试开关依赖跨进程配置，早期常读不到，不能靠 Trace）
+        android.util.Log.i("DLM-Split", "listSubmitMethods=${submits.size} ${submits.map { "${it.declaringClass.name}.${it.name}" }}")
         if (submits.isEmpty()) {
             Trace.log("section filter: submit method not resolved")
             return
@@ -438,6 +440,11 @@ object SplitPageHooks {
                         val tab = tabOf(args.getOrNull(0))
                         val first = args.getOrNull(1) as? List<*>
                         val second = args.getOrNull(2) as? List<*>
+                        android.util.Log.i(
+                            "DLM-Split",
+                            "submit called arg0=${args.getOrNull(0)?.javaClass?.name} tab=$tab " +
+                                "first=${first?.size} second=${second?.size} split=${splitEnabled()}",
+                        )
                         if (first == null || second == null) {
                             Trace.log("section filter: list args not List (first=${args.getOrNull(1)?.javaClass?.name})")
                             false
@@ -529,6 +536,7 @@ object SplitPageHooks {
         // ① 空态卡片的「下载热榜」按钮（RE：viewholder.k.k() 决定按钮可见性，两版方法名未变）
         runCatching {
             val ks = HostResolvers.rankButtonMethods(cl)
+            android.util.Log.i("DLM-Split", "rankButtonMethods=${ks.size} ${ks.map { "${it.declaringClass.name}.${it.name}" }}")
             if (ks.isEmpty()) {
                 Trace.log("rank button: viewholder.k.k not resolved")
             }
@@ -577,6 +585,7 @@ object SplitPageHooks {
                 }
             }
             Trace.log("more button hidden (${binds.size} holders)")
+            android.util.Log.i("DLM-Split", "moreButton bind holders=${binds.size}")
         }.onFailure { Trace.log("more button hook FAIL: $it") }
     }
 }

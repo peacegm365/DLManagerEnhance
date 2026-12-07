@@ -3,10 +3,15 @@ package com.dlmanager.enhance.xposed
 import android.app.Activity
 import android.content.Context
 import android.content.DialogInterface
+import android.graphics.Color
 import android.os.Bundle
 import android.text.InputType
+import android.text.SpannableString
+import android.text.style.ForegroundColorSpan
 import android.widget.EditText
-import com.dlmanager.enhance.abdm.AbdmSettings
+import android.widget.Toast
+import com.dlmanager.enhance.engine.Options
+import com.dlmanager.enhance.engine.Settings
 import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
@@ -42,22 +47,24 @@ object SettingsHooks {
     /** 模块追加的「双页分离」开关（与引擎无关，常驻显示） */
     private const val KEY_SPLIT_PAGES = "pref_dlm_split_pages"
 
-    private const val VALUE_ABDM = "abdm"
+    private const val VALUE_ENGINE = "engine"
     private const val VALUE_THUNDER = "thunder"
-    private val ENGINE_ENTRIES = arrayOf("迅雷下载引擎", "AB下载引擎")
-    private val ENGINE_VALUES = arrayOf(VALUE_THUNDER, VALUE_ABDM)
-
-    /** 模块设置里的原生分组标题 */
-    private const val KEY_CAT_GENERAL = "pref_dlm_cat_general"
-    private const val KEY_CAT_ABDM = "pref_dlm_cat_abdm"
+    private const val ENGINE_TITLE = "Aria2 Next"
+    private val ENGINE_ENTRIES = arrayOf("迅雷下载引擎", ENGINE_TITLE)
+    private const val ARG_SETTINGS_PAGE = "dlm_settings_page"
+    private val ENGINE_VALUES = arrayOf(VALUE_THUNDER, VALUE_ENGINE)
 
 
     private const val INFOFLOW_ACTIVITY =
         "com.android.providers.downloads.ui.activity.InfoFlowSettingActivity"
+    private const val DOWNLOAD_SETTINGS_ACTIVITY =
+        "com.android.providers.downloads.ui.activity.DownloadSettingActivity"
 
     fun install(api: XposedInterface, cl: ClassLoader) {
         // 日志开关由 Trace 惰性读取（install 阶段宿主 Application 往往未就绪）
         Trace.log("MODULE BUILD=20261201-resolver SettingsHooks.install begin")
+        runCatching { ChoiceRow.install(api, cl) }
+            .onFailure { Trace.log("choice row hook FAIL", it) }
         runCatching { hookModuleSwitchRows(api, cl) }
             .onFailure { Trace.log("switch row hook FAIL", it) }
         runCatching { hookSettingsScreen(api, cl) }
@@ -77,7 +84,7 @@ object SettingsHooks {
      */
     private fun hookDownloadDirPersistence(api: XposedInterface, cl: ClassLoader) {
         fun hasCustomDir(): Boolean = runCatching {
-            AbdmSettings.load().downloadDir.trim().startsWith("/")
+            Settings.load().downloadDir.trim().startsWith("/")
         }.getOrDefault(false)
 
         // 宿主覆写方法（列表初始化）：配置了自定义目录时直接吞掉
@@ -112,7 +119,7 @@ object SettingsHooks {
             runCatching {
                 val pref = chain.getThisObject() ?: return@runCatching
                 val key = pref.javaClass.getMethod("getKey").invoke(pref) as? String
-                if (key != "pref_abdm_dynamic_part" && key != "pref_abdm_debug_log") return@runCatching
+                if (key == null || !key.startsWith("pref_dlm_")) return@runCatching
                 val holder = chain.getArg(0) ?: return@runCatching
                 val row = holder.javaClass.getField("itemView").get(holder) as? android.view.View ?: return@runCatching
                 val toggle = row.findViewById<android.view.View>(android.R.id.checkbox) ?: return@runCatching
@@ -136,7 +143,10 @@ object SettingsHooks {
             Trace.log("settings screen: fragment not resolved")
             return
         }
-        val setup = HostResolvers.settingsSetupMethod(jCls, cl)
+        // 装配时机只能挂 onCreatePreferences：它是宿主唯一「载入并装配偏好」的入口。
+        // 不能用「private 无参 void」兜底 —— 本版本 J0.j 里 z1() 属于模块设置页 J0.m，
+        // 而 p1() 是「跳转到模块设置页」的点击方法；挂错会让每次点跳转都重跑一遍装配。
+        val setup = HostResolvers.onCreatePreferences(jCls)
         if (setup != null) {
             api.hook(setup).intercept { chain ->
                 val r = chain.proceed()
@@ -146,7 +156,7 @@ object SettingsHooks {
             }
             Trace.log("settings screen hook installed (${jCls.name}.${setup.name})")
         } else {
-            Trace.log("settings screen: setup method not resolved")
+            Trace.log("settings screen: onCreatePreferences not resolved")
         }
         // 宿主在 onResume 里重写条目可见性（126.07 走 Q1、126.03.24 走 G1，两版 onResume 都不混淆）
         runCatching {
@@ -171,15 +181,15 @@ object SettingsHooks {
         // ① 「信息流设置」入口 → 「模块设置」（无副标题；选迅雷引擎时隐藏）
         refreshModuleEntry(fragment, cl)
 
-        // ② 原「下载引擎智能切换」开关 → 「下载引擎选择」下拉
+        // ② 原「使用迅雷下载引擎」开关 → 「下载引擎选择」下拉
         runCatching {
-            val current = if (AbdmSettings.load().enabled) VALUE_ABDM else VALUE_THUNDER
+            val current = if (Settings.load().enabled) VALUE_ENGINE else VALUE_THUNDER
             replaceWithNativeEngineDropDown(
                 fragment, cl, KEY_ENGINE_ITEM,
                 "下载引擎选择",
                 ENGINE_ENTRIES, ENGINE_VALUES, current,
                 onPick = { picked ->
-                    AbdmSettings.update { it.enabled = picked == VALUE_ABDM }
+                    Settings.update { it.enabled = picked == VALUE_ENGINE }
                     refreshModuleEntry(fragment, cl)
                     Trace.log("engine picked: $picked")
                 },
@@ -208,10 +218,10 @@ object SettingsHooks {
             val sum = runCatching {
                 p?.javaClass?.getMethod("getSummary")?.invoke(p)?.toString()
             }.getOrNull()
-            val cur = AbdmSettings.load().downloadDir.trim()
+            val cur = Settings.load().downloadDir.trim()
             val normalized = sum?.takeIf { it.startsWith("/") }?.let { normalize(it) }
             if (normalized != null && normalized != normalize(cur)) {
-                AbdmSettings.update { it.downloadDir = normalized }
+                Settings.update { it.downloadDir = normalized }
                 Trace.log("migrated download dir: $cur -> $normalized")
             }
         }.onFailure { Trace.log("migrate download dir FAIL", it) }
@@ -297,7 +307,7 @@ object SettingsHooks {
         emptyList<Any>()
     }.getOrDefault(emptyList<Any>())
 
-    /** 重跑全部解析器并弹窗展示结果 */
+    /** 重跑全部解析器并弹窗展示结果；失败项红字，首次解析失败额外弹 Toast */
     private fun showResolveResult(fragment: Any, cl: ClassLoader) {
         val bridgeOk = HostResolvers.reset()
         val report = HostResolvers.resolveReport(cl)
@@ -305,14 +315,28 @@ object SettingsHooks {
         Trace.log("resolve targets: bridge=$bridgeOk failed=$failed/${report.size}")
         report.filter { !it.ok }.forEach { Trace.log("  resolve MISS: ${it.label} ${it.detail ?: ""}") }
 
-        val text = buildString {
+        val text = SpannableString(buildString {
             append("DexKit：").append(if (bridgeOk) "已重建" else "不可用（签名兜底）")
             append("\n失败 ").append(failed).append(" / 共 ").append(report.size).append(" 项\n")
             for (r in report) {
                 append('\n').append(if (r.ok) "✓ " else "✗ ").append(r.label)
                 r.detail?.let { append("  ").append(it) }
             }
+        })
+        // 失败项整行标红（包含 ✓/✗ 与详情）
+        val full = text.toString()
+        var pos = 0
+        for (r in report) {
+            val line = (if (r.ok) "✓ " else "✗ ") + r.label + (r.detail?.let { "  $it" } ?: "")
+            val start = full.indexOf(line, pos)
+            if (start < 0) { pos += line.length; continue }
+            if (!r.ok) {
+                text.setSpan(ForegroundColorSpan(Color.RED), start, start + line.length,
+                    SpannableString.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            pos = start + line.length
         }
+
         val act = fragment.javaClass.getMethod("getActivity").invoke(fragment) as? Activity ?: return
         val builderCls = Class.forName("miuix.appcompat.app.AlertDialog\$Builder", false, cl)
         val builder = builderCls.getConstructor(Context::class.java).newInstance(act)
@@ -323,6 +347,35 @@ object SettingsHooks {
         builderCls.getMethod("setPositiveButton", CharSequence::class.java, listenerCls)
             .invoke(builder, "知道了", null)
         builderCls.getMethod("show").invoke(builder)
+
+        // 首次使用本模块查找混淆目标、且有解析失败时，额外弹 Toast 提醒
+        val prefs = act.getSharedPreferences("dlm_resolve", Context.MODE_PRIVATE)
+        if (!prefs.getBoolean("checked", false)) {
+            prefs.edit().putBoolean("checked", true).apply()
+            if (failed > 0) {
+                val msg = "有 $failed 项混淆目标解析失败，功能可能无法正常使用\n请检查宿主版本是否受支持"
+                runCatching {
+                    val toast = Class.forName("android.widget.Toast", false, cl)
+                        .getMethod("makeText", Context::class.java, CharSequence::class.java, Int::class.javaPrimitiveType)
+                    val duration = toast.invoke(null, act, msg, Toast.LENGTH_LONG) as android.widget.Toast
+                    val bg = android.graphics.drawable.GradientDrawable().apply {
+                        setColor(0xFFB3261E.toInt())
+                        cornerRadius = 12 * act.resources.displayMetrics.density
+                    }
+                    val tv = android.widget.TextView(act).apply {
+                        setText(msg); setTextColor(Color.WHITE)
+                        textSize = 14f
+                        setPadding(24, 16, 24, 16)
+                        background = bg
+                    }
+                    duration.view = tv
+                    duration.show()
+                }.onFailure {
+                    // 自定义 Toast view 失败时退回系统默认 Toast
+                    runCatching { Toast.makeText(act, msg, Toast.LENGTH_LONG).show() }
+                }
+            }
+        }
     }
 
     private fun hookDownloadPathEntry(fragment: Any, cl: ClassLoader, findPref: Method) {
@@ -378,7 +431,7 @@ object SettingsHooks {
                 .edit().putString(KEY_DOWNLOAD_PATH, normalized).apply()
         }
         // 同步到下载服务私有配置（通过 DownloadProvider 进程间接口）
-        val applied = runCatching { AbdmSettings.update { it.downloadDir = normalized } }
+        val applied = runCatching { Settings.update { it.downloadDir = normalized } }
             .onFailure { Trace.log("saveDownloadPath to abdm settings FAIL", it) }
             .getOrNull()
         Trace.log("download dir set: $normalized -> abdm=${applied?.downloadDir ?: "FAIL"}")
@@ -397,7 +450,10 @@ object SettingsHooks {
         if (t != null) {
             api.hook(t).intercept { chain ->
                 val r = chain.proceed()
-                runCatching { rebuildModuleSettings(chain.getThisObject(), cl) }
+                runCatching {
+                    val self = chain.getThisObject()
+                    rebuildModuleSettings(self, cl)
+                }
                     .onFailure { Trace.log("module settings rebuild FAIL: $it") }
                 r
             }
@@ -412,27 +468,44 @@ object SettingsHooks {
             val onStart = HostResolvers.lifecycle(mCls, "onStart") ?: return@runCatching
             api.hook(onStart).intercept { chain ->
                 val r = chain.proceed()
-                runCatching { rebuildModuleSettings(chain.getThisObject(), cl) }
+                runCatching {
+                    val self = chain.getThisObject()
+                    rebuildModuleSettings(self, cl)
+                }
                     .onFailure { Trace.log("onStart re-apply FAIL: $it") }
                 r
             }
             Trace.log("onStart re-apply hook installed (${mCls.simpleName}.onStart)")
         }.onFailure { Trace.log("onStart hook FAIL: $it") }
 
+        // 使用不同的宿主设置组件，避免 singleTop 复用二级页。
+        runCatching {
+            val infoCls = Class.forName(INFOFLOW_ACTIVITY, false, cl)
+            val settingsCls = Class.forName(DOWNLOAD_SETTINGS_ACTIVITY, false, cl)
+            val installFragment = infoCls.superclass.declaredMethods.single { method ->
+                val params = method.parameterTypes
+                params.size == 2 && params[0].isAssignableFrom(mCls) && params[1] == String::class.java &&
+                    method.returnType == Void.TYPE
+            }
+            api.hook(installFragment).intercept { chain ->
+                val activity = chain.getThisObject() as? Activity
+                if (activity != null && settingsCls.isInstance(activity) && settingsPage(activity) != null) {
+                    chain.proceed(arrayOf<Any?>(mCls.getDeclaredConstructor().newInstance(), null))
+                } else {
+                    chain.proceed()
+                }
+            }
+        }.onFailure { Trace.log("settings subpage hook FAIL", it) }
+
         // 二级页标题 + 实验性功能页切换：onCreate（新实例）和 onNewIntent（singleTop 复用）都要处理
         runCatching {
             val actCls = Class.forName(INFOFLOW_ACTIVITY, false, cl)
-
             val onCreate = actCls.getDeclaredMethod("onCreate", Bundle::class.java)
             api.hook(onCreate).intercept { chain ->
                 val r = chain.proceed()
                 runCatching {
                     val a = chain.getThisObject() as Activity
-                    val exp = runCatching {
-                        a.intent?.getBooleanExtra("dl_exp_mode", false) ?: false
-                    }.getOrDefault(false)
-                    a.title = if (exp) "实验性功能" else "模块设置"
-                    Trace.log("InfoFlowSettingActivity.onCreate: exp_mode=$exp, title=${a.title}")
+                    a.title = modulePageTitle(a)
                 }
                 r
             }
@@ -445,21 +518,13 @@ object SettingsHooks {
                 api.hook(onNewIntent).intercept { chain ->
                     val r = chain.proceed()
                     runCatching {
-                        val a = chain.getThisObject() as Activity
-                        val newIntent = chain.getArg(0) as? android.content.Intent
-                        if (newIntent != null) {
-                            // 更新 activity.intent（singleTop 复用时 getIntent 返回旧的）
-                            runCatching {
-                                a.javaClass.getMethod("setIntent", android.content.Intent::class.java)
-                                    .invoke(a, newIntent)
-                            }
-                        }
-                        val exp = runCatching {
-                            newIntent?.getBooleanExtra("dl_exp_mode", false) ?: false
-                        }.getOrDefault(false)
-                        a.title = if (exp) "实验性功能" else "模块设置"
-                        Trace.log("InfoFlowSettingActivity.onNewIntent: exp_mode=$exp, title=${a.title}")
-                        // singleTop 复用时 onCreatePreferences 不会再次调用，需要主动 rebuild 二级页内容
+                        val a = chain.getThisObject() as? Activity ?: return@runCatching
+                        if (!actCls.isInstance(a)) return@runCatching
+                        val newIntent = chain.getArg(0) as? android.content.Intent ?: return@runCatching
+                        a.intent = newIntent
+                        a.title = modulePageTitle(a)
+                        Trace.log("settings page onNewIntent: title=${a.title}")
+                        // singleTop 复用时 onCreatePreferences 不会再次调用，需要主动 rebuild
                         runCatching {
                             val fm = a.javaClass.getMethod("getSupportFragmentManager").invoke(a)
                             val fragments = fm.javaClass.getMethod("getFragments").invoke(fm) as? List<*>
@@ -485,46 +550,22 @@ object SettingsHooks {
             Trace.log("rebuildModuleSettings: findPreference not resolved")
             return
         }
+        val activity = fragment.javaClass.getMethod("getActivity").invoke(fragment) as? Activity ?: return
+        val page = settingsPage(activity)
+        activity.title = modulePageTitle(activity)
+        // 读不到配置时用默认值继续建界面，不让整页因为跨进程读失败而空白
+        val v = runCatching { Settings.load() }
+            .onFailure { Trace.log("rebuildModuleSettings: settings load FAIL: $it") }
+            .getOrElse { Settings.Values() }
 
-        // ---- 应用 ABDM 引擎设置：原位改造原生条目 + 追加模块条目 ----
-        val act = runCatching {
-            fragment.javaClass.getMethod("getActivity").invoke(fragment) as? Activity
-        }.getOrNull() ?: return
-        val v = AbdmSettings.load()
-
-        // ① 原信息流总开关条目：引擎选择已移到主设置页，这里直接隐藏，避免重复
+        // 原信息流总开关条目：引擎开关已移到主设置页，这里隐藏避免重复
         runCatching {
             findPref.invoke(fragment, KEY_PREF_INFO_SHOW)?.let { p ->
-                p.javaClass.getMethod("setVisible", Boolean::class.javaPrimitiveType)
-                    .invoke(p, false)
+                p.javaClass.getMethod("setVisible", Boolean::class.javaPrimitiveType).invoke(p, false)
             }
         }.onFailure { Trace.log("hide info_show FAIL: $it") }
 
-        // 分组：通用 + AB 下载引擎（原生 PreferenceCategory，带标题）
-        val general = getOrCreateCategory(fragment, cl, findPref, KEY_CAT_GENERAL, "通用", KEY_PREF_INFO_SHOW)
-        val abdm = getOrCreateCategory(fragment, cl, findPref, KEY_CAT_ABDM, "AB 下载引擎设置", KEY_PREF_INFO_SHOW)
-
-        // ② 双页分离开关（模块通用设置，与是否选用 AB 引擎无关，始终显示）
-        addCheckBox(
-            fragment, cl, KEY_SPLIT_PAGES, "下载中与已下载分为两页",
-            "关闭后恢复宿主原生的单页列表",
-            v.splitPages, container = general,
-        ) { on ->
-            AbdmSettings.update { it.splitPages = on }
-            SplitPageHooks.invalidateSplitCache()
-        }
-
-        // 调试日志开关：模块通用设置（与引擎无关，常驻显示）
-        addCheckBox(
-            fragment, cl, "pref_abdm_debug_log", "调试日志",
-            "写入新建下载存储目录下的 dlmanager_enhance.log",
-            v.debugLog, container = general,
-        ) { on ->
-            Trace.setEnabled(on)
-            AbdmSettings.update { it.debugLog = on }
-        }
-
-        // ③ 下载线程数 / 最大并发下载数：隐藏宿主原位条目，改到 AB 分组内重建
+        // 隐藏宿主原位的「仅 WiFi 加载 / 热榜」条目（内容已被模块取代）
         for (k in listOf(KEY_PREF_INFO_WIFI, KEY_PREF_RANK)) {
             runCatching {
                 findPref.invoke(fragment, k)?.let { p ->
@@ -532,76 +573,298 @@ object SettingsHooks {
                 }
             }
         }
-        addNumberItem(fragment, cl, "pref_dlm_threads", "下载线程数", v.threads.toLong(), 1, 256, "线程", container = abdm) { n -> AbdmSettings.update { it.threads = n.toInt() } }
-        addNumberItem(fragment, cl, "pref_dlm_concurrent", "最大并发下载数", v.maxConcurrent.toLong(), 0, Int.MAX_VALUE.toLong(), "个（0 为不限）", container = abdm) { n -> AbdmSettings.update { it.maxConcurrent = n.toInt() } }
 
-        // ④ 动态分段 / 最小分段 / 限速 / 重试 / 调试日志（AB 分组）
-        addCheckBox(
-            fragment, cl, "pref_abdm_dynamic_part", "动态分段",
-            "按剩余大小自动拆分 / 合并分段",
-            v.dynamicPart, container = abdm,
-        ) { on -> AbdmSettings.update { it.dynamicPart = on } }
-
-        addNumberItem(fragment, cl, "pref_abdm_min_part", "最小分段大小", v.minPartKb.toLong(), 1, 2097152, "KiB", container = abdm) { n -> AbdmSettings.update { it.minPartKb = n.toInt() } }
-        addNumberItem(fragment, cl, "pref_abdm_speed_limit", "全局限速", v.speedLimitMbps, 0, Long.MAX_VALUE / (1024L * 1024), "MiB/s（0 为不限）", container = abdm) { n -> AbdmSettings.update { it.speedLimitMbps = n } }
-        addNumberItem(fragment, cl, "pref_abdm_retry", "失败重试次数", v.retry.toLong(), 0, 1024, "次", container = abdm) { n -> AbdmSettings.update { it.retry = n.toInt() } }
-
-        // ⑤ 未选用 AB 引擎时隐藏整个 AB 分组（通用分组里的分离开关保留）
-        runCatching {
-            abdm?.let {
-                it.javaClass.getMethod("setVisible", Boolean::class.javaPrimitiveType)
-                    .invoke(it, v.enabled)
+        val anchor = findPref.invoke(fragment, KEY_PREF_INFO_SHOW) ?: return
+        val parent = anchor.javaClass.getMethod("getParent").invoke(anchor) ?: return
+        if (page == null) {
+            addSettingsEntry(fragment, cl, findPref, parent, "general", "通用设置", 0)
+            Options.Group.entries.forEachIndexed { index, group ->
+                addSettingsEntry(fragment, cl, findPref, parent, group.name, group.title, index + 1)
             }
-        }.onFailure { Trace.log("AB category visibility FAIL: $it") }
+            return
+        }
+        if (page != "general") {
+            Options.Group.entries.firstOrNull { it.name == page }?.let { group ->
+                Options.ofGroup(group).filterNot { it.name == "debug-log" }
+                    .forEach { addOption(fragment, cl, it, v, parent) }
+            }
+            return
+        }
+
+        addCheckBox(
+            fragment, cl, KEY_SPLIT_PAGES, "下载中与已下载分为两页",
+            "关闭后恢复宿主原生的单页列表", v.splitPages, parent,
+        ) { on ->
+            runCatching { Settings.update { it.splitPages = on } }
+            SplitPageHooks.invalidateSplitCache()
+        }
+        addCheckBox(
+            fragment, cl, keyOf("debug-log"), "调试日志",
+            "写入下载目录下的 dlmanager_enhance.log", v.debugLog, parent,
+        ) { on ->
+            Trace.setEnabled(on)
+            runCatching { Settings.set("debug-log", on.toString()) }
+        }
     }
 
-    /**
-     * 取或建一个带标题的 PreferenceCategory（幂等：onStart 会多次 rebuild）。
-     * 放在锚点所在 parent 下，order 紧跟锚点。
-     */
-    private fun getOrCreateCategory(
-        fragment: Any, cl: ClassLoader, findPref: Method,
-        key: String, title: String, anchorKey: String,
-    ): Any? = runCatching {
-        val anchor = findPref.invoke(fragment, anchorKey) ?: return@runCatching null
-        val parent = anchor.javaClass.getMethod("getParent").invoke(anchor) ?: return@runCatching null
-        findPref.invoke(fragment, key)?.let { return@runCatching it }
-        val catCls = Class.forName("androidx.preference.PreferenceCategory", false, cl)
-        val ctx = anchor.javaClass.getMethod("getContext").invoke(anchor)
-        val cat = newPreferenceInstance(catCls, ctx) ?: return@runCatching null
-        cat.javaClass.getMethod("setKey", String::class.java).invoke(cat, key)
-        cat.javaClass.getMethod("setTitle", CharSequence::class.java).invoke(cat, title)
-        cat.javaClass.getMethod("setPersistent", Boolean::class.javaPrimitiveType).invoke(cat, false)
-        val anchorOrder = anchor.javaClass.getMethod("getOrder").invoke(anchor) as Int
-        cat.javaClass.getMethod("setOrder", Int::class.javaPrimitiveType).invoke(cat, anchorOrder + 1)
-        val add = HostResolvers.preferenceGroupAdd(parent.javaClass) ?: return@runCatching null
-        add.invoke(parent, cat)
-        cat
-}.onFailure { Trace.log("getOrCreateCategory FAIL [$key]: $it") }.getOrNull()
+    private fun addSettingsEntry(fragment: Any, cl: ClassLoader, findPref: Method, parent: Any, page: String, title: String, order: Int) {
+        val key = "pref_dlm_page_$page"
+        if (findPref.invoke(fragment, key) != null) return
+        val cls = HostResolvers.preferenceClass(cl)
+        val ctx = parent.javaClass.getMethod("getContext").invoke(parent)
+        val pref = cls.getConstructor(Context::class.java).newInstance(ctx)
+        cls.getMethod("setKey", String::class.java).invoke(pref, key)
+        cls.getMethod("setTitle", CharSequence::class.java).invoke(pref, title)
+        cls.getMethod("setOrder", Int::class.javaPrimitiveType).invoke(pref, order)
+        cls.getMethod("setPersistent", Boolean::class.javaPrimitiveType).invoke(pref, false)
+        val listenerClass = HostResolvers.clickListenerClass(cl)
+        val listener = Proxy.newProxyInstance(cl, arrayOf(listenerClass)) { proxy, method, args ->
+            when {
+                isClickCallback(method) -> {
+                    runCatching { openSettingsPage(fragment, page) }
+                        .onFailure { Trace.log("open settings page FAIL", it) }
+                    true
+                }
+                method.name == "equals" -> proxy === args?.getOrNull(0)
+                method.name == "hashCode" -> System.identityHashCode(proxy)
+                method.name == "toString" -> "DLMSettingsPageListener"
+                else -> null
+            }
+        }
+        cls.getMethod("setOnPreferenceClickListener", listenerClass).invoke(pref, listener)
+        HostResolvers.preferenceGroupAdd(parent.javaClass)?.invoke(parent, pref)
+    }
 
-    private fun addNumberItem(fragment: Any, cl: ClassLoader, key: String, title: String, current: Long, min: Long, max: Long, unit: String, container: Any? = null, save: (Long) -> Unit) {
+    private fun settingsPage(activity: Activity): String? {
+        if (activity.javaClass.name != DOWNLOAD_SETTINGS_ACTIVITY) return null
+        val page = activity.intent.getStringExtra(ARG_SETTINGS_PAGE)
+        return page?.takeIf { it == "general" || Options.Group.entries.any { group -> group.name == it } }
+    }
+
+    private fun modulePageTitle(activity: Activity): String = when (val page = settingsPage(activity)) {
+        "general" -> "通用设置"
+        null -> if (activity.intent.getBooleanExtra("dl_exp_mode", false)) "实验性功能" else "模块设置"
+        else -> Options.Group.entries.first { it.name == page }.title
+    }
+
+    private fun openSettingsPage(fragment: Any, page: String) {
+        val activity = fragment.javaClass.getMethod("getActivity").invoke(fragment) as? Activity ?: return
+        val intent = android.content.Intent().setClassName(activity.packageName, DOWNLOAD_SETTINGS_ACTIVITY)
+            .putExtra(ARG_SETTINGS_PAGE, page)
+        activity.startActivity(intent)
+    }
+
+    /** 按选项表生成单个条目（开关 / 数值 / 大小 / 文本自动分派） */
+    private fun addOption(
+        fragment: Any, cl: ClassLoader,
+        option: Options.Option, v: Settings.Values, container: Any?,
+    ) {
+        val current = v.get(option.name)
+        when (option.type) {
+            Options.Type.SWITCH -> addCheckBox(
+                fragment, cl, keyOf(option.name), option.title, option.summary,
+                current.toBooleanStrictOrNull() ?: (option.default == "true"), container,
+            ) { on -> runCatching { Settings.set(option.name, on.toString()) } }
+
+            Options.Type.NUMBER -> addLongItem(
+                fragment, cl, keyOf(option.name), option.title, option.summary,
+                (current.toLongOrNull() ?: option.default.toLongOrNull() ?: 0L)
+                    .coerceIn(option.min, option.max),
+                option.min, option.max, option.unit, container,
+            ) { n -> runCatching { Settings.set(option.name, n.toString()) } }
+
+            // SIZE：按 KiB 输入，存成 aria2 的 "512K" 写法
+            Options.Type.SIZE -> addLongItem(
+                fragment, cl, keyOf(option.name), option.title, option.summary,
+                (Settings.parseSize(current) / 1024).coerceIn(option.min, option.max),
+                option.min, option.max, option.unit, container,
+            ) { n -> runCatching { Settings.set(option.name, "${n}K") } }
+
+            Options.Type.TEXT -> {
+                val choices = when (option.name) {
+                    "bt-encryption" -> listOf("preferred" to "优先", "required" to "强制", "disabled" to "禁用")
+                    "bt-transport" -> listOf("tcp" to "TCP", "utp" to "uTP", "both" to "两者")
+                    "media-format" -> listOf("mp4" to "MP4", "mkv" to "MKV")
+                    "media-video", "media-audio", "media-subtitles" ->
+                        listOf("best" to "最佳", "none" to "不使用")
+                    "file-allocation" -> listOf("none" to "不预分配", "prealloc" to "预分配")
+                    else -> emptyList()
+                }
+                if (choices.isEmpty()) {
+                    addTextItem(fragment, cl, keyOf(option.name), option.title, current, option.summary,
+                        option.default, container) { Settings.set(option.name, it) }
+                } else {
+                    val customKey = when (option.name) {
+                        "media-video", "media-audio", "media-subtitles" -> "${option.name}-custom"
+                        else -> null
+                    }
+                    addChoiceItem(fragment, cl, option, current, container, choices, customKey, customKey?.let { v[it] }.orEmpty())
+                }
+            }
+        }
+    }
+
+    private fun keyOf(optionName: String) = "pref_dlm_opt_" + optionName.replace('-', '_')
+
+    /** 数值条目：在指定容器里创建或复用 preference，点击弹数字输入框 */
+    private fun addLongItem(
+        fragment: Any, cl: ClassLoader, key: String, title: String, summary: String,
+        current: Long, min: Long, max: Long, unit: String,
+        container: Any?, save: (Long) -> Unit,
+    ) {
         runCatching {
             val find = HostResolvers.findPreferenceMethod(cl) ?: return
-            val anchor = find.invoke(fragment, KEY_PREF_INFO_SHOW) ?: return
+            val parent = container ?: return
             val prefClass = HostResolvers.preferenceClass(cl)
-            val hostParent = anchor.javaClass.getMethod("getParent").invoke(anchor) ?: return
-            val parent = container ?: hostParent
-            val existing = find.invoke(fragment, key)
-            val pref = existing ?: prefClass.getConstructor(Context::class.java).newInstance(anchor.javaClass.getMethod("getContext").invoke(anchor)).also {
-                it.javaClass.getMethod("setKey", String::class.java).invoke(it, key)
-                it.javaClass.getMethod("setPersistent", Boolean::class.javaPrimitiveType).invoke(it, false)
-                parent.javaClass.getMethod("b", prefClass).invoke(parent, it)
+            val existing = runCatching { find.invoke(fragment, key) }.getOrNull()
+            val pref = if (existing != null && prefClass.isInstance(existing)) existing else {
+                prefClass.getConstructor(Context::class.java)
+                    .newInstance(parent.javaClass.getMethod("getContext").invoke(parent)).also {
+                        it.javaClass.getMethod("setKey", String::class.java).invoke(it, key)
+                        it.javaClass.getMethod("setPersistent", Boolean::class.javaPrimitiveType).invoke(it, false)
+                        parent.javaClass.getMethod("b", prefClass).invoke(parent, it)
+                    }
             }
-            bindNumberItem(pref, fragment, cl, title, current, min, max, unit, save)
-        }.onFailure { Trace.log("add number preference failed: $key", it) }
+            bindNumberItem(pref, fragment, cl, title, summary, current, min, max, unit, save)
+        }.onFailure { Trace.log("add long preference failed: $key", it) }
     }
 
-    private fun bindNumberItem(pref: Any, fragment: Any, cl: ClassLoader, title: String, current: Long, min: Long, max: Long, unit: String, save: (Long) -> Unit) {
+    private fun addChoiceItem(
+        fragment: Any, cl: ClassLoader, option: Options.Option, current: String,
+        container: Any?, choices: List<Pair<String, String>>, customKey: String?, custom: String,
+    ) {
+        val parent = container ?: return
+        val find = HostResolvers.findPreferenceMethod(cl) ?: return
+        val cls = Class.forName("miuix.preference.BasePreference", false, cl)
+        val key = keyOf(option.name)
+        val pref = find.invoke(fragment, key) ?: cls.getConstructor(Context::class.java)
+            .newInstance(parent.javaClass.getMethod("getContext").invoke(parent)).also {
+                cls.getMethod("setKey", String::class.java).invoke(it, key)
+                cls.getMethod("setPersistent", Boolean::class.javaPrimitiveType).invoke(it, false)
+                // Miuix's adapter otherwise attaches a touch foreground after Preference.onBindViewHolder.
+                cls.getMethod("setTouchAnimationEnable", Boolean::class.javaPrimitiveType).invoke(it, false)
+                cls.getMethod("setClickable", Boolean::class.javaPrimitiveType).invoke(it, false)
+                val context = parent.javaClass.getMethod("getContext").invoke(parent) as Context
+                val layout = context.resources.getIdentifier("miuix_preference_layout", "layout", context.packageName)
+                check(layout != 0) { "Native preference layout missing" }
+                cls.getMethod("setLayoutResource", Int::class.javaPrimitiveType).invoke(it, layout)
+                cls.getMethod("setWidgetLayoutResource", Int::class.javaPrimitiveType).invoke(it, 0)
+                HostResolvers.preferenceGroupAdd(parent.javaClass)?.invoke(parent, it)
+            }
+        cls.getMethod("setTitle", CharSequence::class.java).invoke(pref, option.title)
+        cls.getMethod("setSummary", CharSequence::class.java).invoke(pref, null)
+        cls.getMethod("setSelectable", Boolean::class.javaPrimitiveType).invoke(pref, false)
+        ChoiceRow.bind(pref, option, current, choices, customKey, custom)
+
+    }
+
+    /** 文本类条目（代理 / UA / Tracker 等）：点开输入框，允许清空 */
+    private fun addTextItem(
+        fragment: Any, cl: ClassLoader, key: String, title: String,
+        current: String, summary: String, default: String,
+        container: Any?, save: (String) -> Unit,
+    ) {
+        runCatching {
+            val find = HostResolvers.findPreferenceMethod(cl) ?: return
+            val parent = container ?: return
+            val prefClass = HostResolvers.preferenceClass(cl)
+            val existing = runCatching { find.invoke(fragment, key) }.getOrNull()
+            val pref = if (existing != null && prefClass.isInstance(existing)) existing else {
+                prefClass.getConstructor(Context::class.java)
+                    .newInstance(parent.javaClass.getMethod("getContext").invoke(parent)).also {
+                        it.javaClass.getMethod("setKey", String::class.java).invoke(it, key)
+                        it.javaClass.getMethod("setPersistent", Boolean::class.javaPrimitiveType).invoke(it, false)
+                        parent.javaClass.getMethod("b", prefClass).invoke(parent, it)
+                    }
+            }
+            runCatching { pref.javaClass.getMethod("setWidgetLayoutResource", Int::class.javaPrimitiveType).invoke(pref, 0) }
+            pref.javaClass.getMethod("setTitle", CharSequence::class.java).invoke(pref, title)
+            val value = arrayOf(current)
+            fun summary() {
+                val shown = value[0].ifBlank {
+                    // 默认值为空时不留「默认 ()」这种空壳文案
+                    if (default.isBlank()) "未设置" else "默认（$default）"
+                }
+                pref.javaClass.getMethod("setSummary", CharSequence::class.java).invoke(pref, "$shown\n$summary")
+            }
+            summary()
+
+            val listenerCls = HostResolvers.clickListenerClass(cl)
+            val listener = Proxy.newProxyInstance(cl, arrayOf(listenerCls)) { proxy, method, args ->
+                when {
+                    isClickCallback(method) -> {
+                        val act = fragment.javaClass.getMethod("getActivity").invoke(fragment) as? Activity
+                        if (act != null) {
+                            showTextInput(act, cl, title, value[0], default) { text ->
+                                save(text)
+                                value[0] = text
+                                summary()
+                            }
+                        }
+                        true
+                    }
+                    method.name == "equals" -> proxy === args?.getOrNull(0)
+                    method.name == "hashCode" -> System.identityHashCode(proxy)
+                    method.name == "toString" -> "DLMTextListener"
+                    else -> null
+                }
+            }
+            pref.javaClass.getMethod("setOnPreferenceClickListener", listenerCls).invoke(pref, listener)
+        }.onFailure { Trace.log("add text preference failed: $key", it) }
+    }
+
+    internal fun showTextInput(
+        act: Context, cl: ClassLoader, title: String, current: String, placeholder: String,
+        onDismiss: (() -> Unit)? = null,
+        save: (String) -> Unit,
+    ) {
+        val input = EditText(act).apply {
+            setText(current)
+            setSelection(text.length)
+            hint = placeholder
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine(false); maxLines = 3
+        }
+        val pad = (24 * act.resources.displayMetrics.density).toInt()
+        val wrapper = android.widget.FrameLayout(act).apply {
+            setPadding(pad, pad / 3, pad, 0); addView(input)
+        }
+        val builderCls = Class.forName("miuix.appcompat.app.AlertDialog\$Builder", false, cl)
+        val builder = builderCls.getConstructor(Context::class.java).newInstance(act)
+        builderCls.getMethod("setTitle", CharSequence::class.java).invoke(builder, title)
+        builderCls.getMethod("setView", android.view.View::class.java).invoke(builder, wrapper)
+        builderCls.getMethod("setNegativeButton", CharSequence::class.java, DialogInterface.OnClickListener::class.java)
+            .invoke(builder, "取消", null)
+        builderCls.getMethod("setPositiveButton", CharSequence::class.java, DialogInterface.OnClickListener::class.java)
+            .invoke(builder, "确定", null)
+        val dialog = builderCls.getMethod("create").invoke(builder) as android.app.Dialog
+        dialog.setOnShowListener {
+            val ok = dialog.javaClass.getMethod("getButton", Int::class.javaPrimitiveType)
+                .invoke(dialog, -1) as android.widget.Button
+            ok.setOnClickListener {
+                val text = input.text?.toString()?.trim() ?: ""
+                runCatching { save(text); dialog.dismiss() }
+                    .onFailure { input.error = if (it is IllegalArgumentException) it.message else "保存失败"; Trace.log("save text failed: $title", it) }
+            }
+        }
+        if (onDismiss != null) dialog.setOnDismissListener { onDismiss() }
+        dialog.show()
+    }
+
+    private fun bindNumberItem(
+        pref: Any, fragment: Any, cl: ClassLoader, title: String, description: String,
+        current: Long, min: Long, max: Long, unit: String,
+        save: (Long) -> Unit,
+    ) {
         runCatching { pref.javaClass.getMethod("setWidgetLayoutResource", Int::class.javaPrimitiveType).invoke(pref, 0) }
         runCatching { pref.javaClass.getMethod("setPersistent", Boolean::class.javaPrimitiveType).invoke(pref, false) }
         pref.javaClass.getMethod("setTitle", CharSequence::class.java).invoke(pref, title)
         val value = longArrayOf(current)
-        fun summary() = pref.javaClass.getMethod("setSummary", CharSequence::class.java).invoke(pref, "${value[0]} $unit")
+        fun summary() {
+            val shown = if (unit.isBlank()) "${value[0]}" else "${value[0]} $unit"
+            pref.javaClass.getMethod("setSummary", CharSequence::class.java)
+                .invoke(pref, "$shown\n$description")
+        }
         summary()
         val listenerCls = HostResolvers.clickListenerClass(cl)
         val listener = Proxy.newProxyInstance(cl, arrayOf(listenerCls)) { proxy, method, args ->
@@ -663,13 +926,10 @@ object SettingsHooks {
             val parent = container ?: hostParent
             val cbCls = Class.forName("androidx.preference.CheckBoxPreference", false, cl)
 
-            // 幂等：已追加过则只刷新文案与状态
+            // 幂等：复用已有条目时，文案/状态/监听器全部重绑（只刷新文案会让点击失效）
             val exists = runCatching { findPref.invoke(fragment, key) }.getOrNull()
             if (exists != null && cbCls.isInstance(exists)) {
-                exists.javaClass.getMethod("setTitle", CharSequence::class.java).invoke(exists, title)
-                exists.javaClass.getMethod("setSummary", CharSequence::class.java).invoke(exists, summary)
-                exists.javaClass.getMethod("setChecked", Boolean::class.javaPrimitiveType)
-                    .invoke(exists, current)
+                refreshCheckBox(exists, cl, title, summary, current, onToggle)
                 return@runCatching
             }
 
@@ -678,26 +938,38 @@ object SettingsHooks {
                 Trace.log("addCheckBox: no usable constructor for ${cbCls.name}")
                 return@runCatching
             }
-            cb.javaClass.getMethod("setTitle", CharSequence::class.java).invoke(cb, title)
-            cb.javaClass.getMethod("setSummary", CharSequence::class.java).invoke(cb, summary)
             cb.javaClass.getMethod("setKey", String::class.java).invoke(cb, key)
             cb.javaClass.getMethod("setPersistent", Boolean::class.javaPrimitiveType).invoke(cb, false)
-            cb.javaClass.getMethod("setChecked", Boolean::class.javaPrimitiveType).invoke(cb, current)
-
-            val changeCls = HostResolvers.changeListenerClass(cl)
-            val change = Proxy.newProxyInstance(cl, arrayOf(changeCls)) { _, method, args ->
-                if (method.returnType == Boolean::class.javaPrimitiveType && args != null && args.size == 2) {
-                    val b = args[1] as? Boolean ?: false
-                    runCatching { onToggle(b) }
-                    true
-                } else null
-            }
-            cb.javaClass.getMethod("setOnPreferenceChangeListener", changeCls).invoke(cb, change)
+            refreshCheckBox(cb, cl, title, summary, current, onToggle)
 
             parent.javaClass.getMethod("b", HostResolvers.preferenceClass(cl))
                 .invoke(parent, cb)
             Trace.log("addCheckBox ok [$key]")
         }.onFailure { Trace.log("addCheckBox FAIL [$key]: $it") }
+    }
+
+    /** 刷新 CheckBox 条目并重绑 change 监听器（rebuild 时复用同一对象） */
+    private fun refreshCheckBox(
+        cb: Any, cl: ClassLoader, title: String, summary: String,
+        current: Boolean, onToggle: (Boolean) -> Unit,
+    ) {
+        runCatching {
+            cb.javaClass.getMethod("setTitle", CharSequence::class.java).invoke(cb, title)
+            cb.javaClass.getMethod("setSummary", CharSequence::class.java).invoke(cb, summary)
+            runCatching {
+                cb.javaClass.getMethod("setChecked", Boolean::class.javaPrimitiveType).invoke(cb, current)
+            }
+            val changeCls = HostResolvers.changeListenerClass(cl)
+            val change = Proxy.newProxyInstance(cl, arrayOf(changeCls)) { _, method, args ->
+                if (method.returnType == Boolean::class.javaPrimitiveType && args != null && args.size == 2) {
+                    val b = args[1] as? Boolean ?: false
+                    runCatching { onToggle(b) }
+                        .onFailure { Trace.log("toggle $title FAIL: $it") }
+                    true
+                } else null
+            }
+            cb.javaClass.getMethod("setOnPreferenceChangeListener", changeCls).invoke(cb, change)
+        }.onFailure { Trace.log("refreshCheckBox FAIL [$title]: $it") }
     }
 
     // ---- 引擎选择：用宿主「数据网络下载限制」同款控件 xunleix.preference.DropDownPreference ----

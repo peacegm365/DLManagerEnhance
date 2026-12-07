@@ -22,7 +22,9 @@ local.properties
 
 # 发布时排除
 _re/
-tools/
 nohup.out
 .gradle/
 *.log
+
+*.jks
+*.keystore

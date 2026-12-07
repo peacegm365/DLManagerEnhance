@@ -1,109 +1,110 @@
 package com.dlmanager.enhance.xposed
 
+import android.os.Process
 import android.util.Log
+import com.dlmanager.enhance.engine.Bridge
+import com.dlmanager.enhance.engine.Settings
+import com.dlmanager.enhance.engine.XunleiHooks
+import com.dlmanager.enhance.module.BuildConfig
 import io.github.libxposed.api.XposedModule
+import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
+import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 
-/**
- * LSPosed 现代 API 入口（libxposed API 102）。
- * 静态作用域：com.android.providers.downloads.ui / com.android.providers.downloads
- */
+/** LSPosed Modern API 102；仅安装在下载管理 UI 和 provider。 */
 class ModuleEntry : XposedModule() {
+    private val hosts = linkedMapOf<String, Pair<ClassLoader, List<String>>>()
+
     override fun onModuleLoaded(param: ModuleLoadedParam) {
-        Log.i(ModuleRuntime.TAG, "onModuleLoaded process=${param.processName} systemServer=${param.isSystemServer}")
+        log("loaded process=${param.processName}")
     }
 
+    @Synchronized
     override fun onPackageReady(param: PackageReadyParam) {
         val pkg = param.packageName
         if (pkg != ModuleRuntime.UI_PKG && pkg != ModuleRuntime.PROVIDER_PKG) return
+        val info = param.applicationInfo
+        register(pkg, param.classLoader, listOfNotNull(info.sourceDir) + info.splitSourceDirs.orEmpty())
+    }
+
+    @Synchronized
+    override fun onHotReloading(param: HotReloadingParam): Boolean {
+        if (hosts.isEmpty()) return false
+        // Keep only platform containers and host objects across module class loaders.
+        param.setSavedInstanceState(hosts.map { (pkg, host) ->
+            arrayOf<Any>(pkg, host.first, host.second.toTypedArray())
+        }.toTypedArray())
+        if (ModuleRuntime.PROVIDER_PKG in hosts && !Bridge.stopForReload()) {
+            log("reload deferred: restart DownloadProvider if the native engine has been loaded, or retry after tasks stop")
+            return false
+        }
+        return true
+    }
+
+    @Synchronized
+    override fun onHotReloaded(param: HotReloadedParam) {
+        super.onHotReloaded(param)
+        when (val saved = param.savedInstanceState) {
+            is Array<*> -> for (item in saved) {
+                val host = item as? Array<*> ?: continue
+                val pkg = host.getOrNull(0) as? String ?: continue
+                val cl = host.getOrNull(1) as? ClassLoader ?: continue
+                val paths = (host.getOrNull(2) as? Array<*>)?.filterIsInstance<String>().orEmpty()
+                register(pkg, cl, paths)
+            }
+        }
+        // Older builds handed over Kotlin Pair objects from an incompatible loader.
+        if (hosts.isEmpty()) {
+            val pkg = when (param.processName) {
+                "android.process.media" -> ModuleRuntime.PROVIDER_PKG
+                "android.process.mediaUI" -> ModuleRuntime.UI_PKG
+                else -> return
+            }
+            val app = Class.forName("android.app.ActivityThread")
+                .getMethod("currentApplication").invoke(null) as? android.app.Application ?: return
+            if (app.packageName != pkg) return
+            val info = app.applicationInfo
+            register(pkg, app.classLoader, listOfNotNull(info.sourceDir) + info.splitSourceDirs.orEmpty())
+        }
+        log("reloaded process=${param.processName} scopes=${hosts.keys}")
+    }
+
+    private fun register(pkg: String, cl: ClassLoader, apkPaths: List<String>) {
+        if (hosts.putIfAbsent(pkg, cl to apkPaths) != null) return
         ModuleRuntime.init(this)
-        val cl = param.classLoader
-        if (pkg == ModuleRuntime.PROVIDER_PKG) {
-            try {
-                com.dlmanager.enhance.abdm.AbdmSettings.installProviderBridge(this, cl)
-            } catch (t: Throwable) {
-                Log.e(ModuleRuntime.TAG, "ABDM settings bridge failed", t)
+        log("register scope=$pkg")
+        when (pkg) {
+            ModuleRuntime.PROVIDER_PKG -> {
+                install("settings bridge") { Settings.installProviderBridge(this, cl) }
+                install("engine hooks") { XunleiHooks.install(this, cl) }
+                install("BtEnqueueFix") { BtEnqueueFix.install(this, cl) }
             }
-        }
-        Log.i(ModuleRuntime.TAG, "onPackageReady $pkg loader=$cl")
-
-        // 仅 UI 进程安装界面改造 hooks
-        if (pkg == ModuleRuntime.UI_PKG) {
-            // 混淆类解析（DexKit）：宿主 base APK + split APK
-            HostResolvers.init(apkPathsOf(param))
-            try {
-                SettingsHooks.install(this, cl)
-            } catch (t: Throwable) {
-                Log.e(ModuleRuntime.TAG, "SettingsHooks failed", t)
-            }
-            try {
-                SplitPageHooks.install(this, cl)
-            } catch (t: Throwable) {
-                Log.e(ModuleRuntime.TAG, "SplitPageHooks failed", t)
-            }
-            try {
-                TaskDetailHooks.install(this, cl)
-            } catch (t: Throwable) {
-                Log.e(ModuleRuntime.TAG, "TaskDetailHooks failed", t)
-            }
-            try {
-                NewDownloadHooks.install(this, cl)
-            } catch (t: Throwable) {
-                Log.e(ModuleRuntime.TAG, "NewDownloadHooks failed", t)
-            }
-            try {
-                LocalNameHooks.install(this, cl)
-            } catch (t: Throwable) {
-                Log.e(ModuleRuntime.TAG, "LocalNameHooks failed", t)
-            }
-            // 种子入队失败诊断（不改行为，只补日志）
-            try {
-                BtEnqueueDiag.install(this, cl)
-            } catch (t: Throwable) {
-                Log.e(ModuleRuntime.TAG, "BtEnqueueDiag failed", t)
-            }
-            // 已下载的 .torrent 直接进「选择子文件下载」页，不弹第三方应用选择器
-            try {
-                BtOpenHooks.install(this, cl)
-            } catch (t: Throwable) {
-                Log.e(ModuleRuntime.TAG, "BtOpenHooks failed", t)
-            }
-            // 任务详情页：去掉「下载详情 / 文件列表」两个页签，只留子文件列表
-            try {
-                DetailTabHooks.install(this, cl)
-            } catch (t: Throwable) {
-                Log.e(ModuleRuntime.TAG, "DetailTabHooks failed", t)
-            }
-            // BT 子文件分组：已停用。
-            // 原因：子文件是 bt_detail 的行，不是独立下载任务，没有 downloads._id。
-            // 强行把它们做成主列表卡片会导致点击后查不到任务（提示“任务已删除”），
-            // 且无法区分“已勾选下载”与“未勾选”的子文件。宿主原生的详情页选择方式才是正确的。
-            // 如需该视觉，需要先为每个子文件创建真实的下载任务，属于产品级改动。
-        }
-
-        // provider 进程：把迅雷下载引擎换成 AB Download Manager
-        if (pkg == ModuleRuntime.PROVIDER_PKG) {
-            try {
-                com.dlmanager.enhance.abdm.XunleiHooks.install(this, cl)
-            } catch (t: Throwable) {
-                Log.e(ModuleRuntime.TAG, "XunleiHooks(ABDM) failed", t)
-            }
-            // BT 入队被 provider 列白名单拒绝（UI/provider 版本不匹配时必现）
-            try {
-                BtEnqueueFix.install(this, cl)
-            } catch (t: Throwable) {
-                Log.e(ModuleRuntime.TAG, "BtEnqueueFix failed", t)
+            ModuleRuntime.UI_PKG -> {
+                HostResolvers.init(apkPaths)
+                install("SettingsHooks") { SettingsHooks.install(this, cl) }
+                install("SplitPageHooks") { SplitPageHooks.install(this, cl) }
+                install("TaskDetailHooks") { TaskDetailHooks.install(this, cl) }
+                install("NewDownloadHooks") { NewDownloadHooks.install(this, cl) }
+                install("LocalNameHooks") { LocalNameHooks.install(this, cl) }
+                install("BtEnqueueDiag") { BtEnqueueDiag.install(this, cl) }
+                install("BtOpenHooks") { BtOpenHooks.install(this, cl) }
+                install("DetailTabHooks") { DetailTabHooks.install(this, cl) }
             }
         }
     }
 
-    /** base APK + split APK 路径（DexKit 需要全部 dex；任一失败不影响其余解析） */
-    private fun apkPathsOf(param: PackageReadyParam): List<String> {
-        val info = runCatching { param.applicationInfo }.getOrNull() ?: return emptyList()
-        return buildList {
-            info.sourceDir?.let { add(it) }
-            info.splitSourceDirs?.filterNotNull()?.let { addAll(it) }
+    private inline fun install(name: String, body: () -> Unit) {
+        try {
+            body()
+        } catch (t: Throwable) {
+            Log.e(ModuleRuntime.TAG, "$name failed", t)
         }
     }
+
+    private fun log(message: String) {
+        Log.i(ModuleRuntime.TAG, "v${BuildConfig.VERSION_NAME} pid=${Process.myPid()} loader=$classLoaderId $message")
+    }
+
+    private val classLoaderId get() = javaClass.classLoader?.toString()
 }
