@@ -355,7 +355,7 @@ object HostResolvers {
             ClassMatcher.create().usingEqStrings(
                 listOf("info_flow_show", "key_rank_show", "info_flow_only_load_wifi_new", "Banner_show"),
             ),
-            cl, listOf("T0.D", "S0.D"),
+            cl, listOf("T0.D", "S0.D", "W0.D"),
             label = "prefs",
         )
     }
@@ -426,23 +426,25 @@ object HostResolvers {
         ).firstOrNull()
     }
 
-    /**
-     * 宿主"把默认下载目录写进偏好"的入口：126.07=`T0/D.S()` / 126.03.24=`S0/D.S()`。
-     * 方法体：putString("download_path", 默认常量) + commit，public 无参 void。
-     * 类锚点：单例字段 c + 大量 `download_path`/偏好读写，方法体内出现 download_path 且无参 void。
-     * 新建下载成功后宿主会调它，同样会把自定义目录冲掉。
-     */
+    /** 新建下载后，宿主会把默认目录通过 putString("download_path", ...) + commit 写回。 */
     fun downloadPathDefaultSetter(cl: ClassLoader): Method? = cached("downloadPathDefaultSetter") {
-        val holder = runCatching { Class.forName("com.android.providers.downloads.ui.app.GlobalApplication", false, cl) }.getOrNull()
-        // T0/D(126.07) 与 S0/D(126.03.24)：已知类名兜底，避免全局 DexKit 搜索命中其它写偏好方法
-        val cls = listOf("T0.D", "S0.D").firstNotNullOfOrNull { n ->
-            runCatching { Class.forName(n, false, cl) }.getOrNull()
-        } ?: return@cached null
-        if (holder == null) return@cached null
-        cls.declaredMethods.firstOrNull { m ->
-            m.parameterTypes.isEmpty() && m.returnType == Void.TYPE &&
-                m.name in listOf("S", "Y")
-        }?.apply { isAccessible = true }
+        val cls = prefs(cl) ?: return@cached null
+        val data = runCatching { bridge?.getClassData(cls) }.getOrNull()
+        methodsIn(
+            data,
+            MethodMatcher.create().paramCount(0).returnType("void").modifiers(Modifier.PUBLIC)
+                .usingEqStrings("download_path")
+                .addInvoke("Landroid/content/SharedPreferences\$Editor;->putString(Ljava/lang/String;Ljava/lang/String;)Landroid/content/SharedPreferences\$Editor;")
+                .addInvoke("Landroid/content/SharedPreferences\$Editor;->commit()Z"),
+            cl, label = "downloadPathDefaultSetter",
+        ).singleOrNull()?.let { return@cached it }
+
+        val name = when (cls.name) {
+            "T0.D", "S0.D" -> "S"
+            "W0.D" -> "b0" // 126.03.24.806007 standalone
+            else -> return@cached null
+        }
+        bySignature(cls, 0, Void.TYPE).singleOrNull { it.name == name && Modifier.isPublic(it.modifiers) }
     }
 
     /** 底栏/双页框架开关（D0/c.i()，两版本类名方法名都未混淆） */

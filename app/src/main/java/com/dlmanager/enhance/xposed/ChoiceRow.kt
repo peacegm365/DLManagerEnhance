@@ -130,14 +130,21 @@ internal object ChoiceRow {
     fun install(api: XposedInterface, cl: ClassLoader) {
         val method = HostResolvers.preferenceClass(cl).getDeclaredMethod("onBindViewHolder", HostResolvers.preferenceViewHolderClass(cl))
         api.hook(method).intercept { chain ->
-            val holder = chain.getArg(0)
-            val row = holder?.javaClass?.getField("itemView")?.get(holder) as? View
-            val previous = row?.findViewWithTag<FrameLayout>(MARKER)
-            if (previous != null) {
-                (previous.getChildAt(0) as? ComposeView)?.disposeComposition()
-                (previous.parent as? android.view.ViewGroup)?.removeView(previous)
-                arrow(row)?.visibility = View.VISIBLE
-            }
+            val row = runCatching {
+                val holder = chain.getArg(0)
+                holder?.javaClass?.getField("itemView")?.get(holder) as? View
+            }.onFailure { Trace.log("inline choice holder lookup failed", it) }.getOrNull()
+            runCatching {
+                val previous = row?.findViewWithTag<FrameLayout>(MARKER)
+                if (previous != null) {
+                    try {
+                        (previous.getChildAt(0) as? ComposeView)?.disposeComposition()
+                    } finally {
+                        (previous.parent as? android.view.ViewGroup)?.removeView(previous)
+                        arrow(row)?.visibility = View.VISIBLE
+                    }
+                }
+            }.onFailure { Trace.log("inline choice cleanup failed", it) }
             val result = chain.proceed()
             runCatching {
                 val model = models[chain.getThisObject()] ?: return@runCatching

@@ -15,6 +15,12 @@ import com.dlmanager.enhance.engine.Settings
 import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 设置页改造 + 信息流全关（UI 进程）——全部复用原生 UI，零自绘。
@@ -795,10 +801,19 @@ object SettingsHooks {
                     isClickCallback(method) -> {
                         val act = fragment.javaClass.getMethod("getActivity").invoke(fragment) as? Activity
                         if (act != null) {
-                            showTextInput(act, cl, title, value[0], default) { text ->
+                            val saveValue: (String) -> Unit = { text ->
                                 save(text)
                                 value[0] = text
                                 summary()
+                            }
+                            if (key == keyOf("bt-tracker")) {
+                                showTextInput(act, cl, title, value[0], default, save = saveValue,
+                                    action = "从 URL 导入" to {
+                                        showTextInput(act, cl, "从 URL 导入 Tracker", TrackerList.RECOMMENDED_URL,
+                                            "每行一个 Tracker 的纯文本列表", fetch = TrackerList::fetch, save = saveValue)
+                                    })
+                            } else {
+                                showTextInput(act, cl, title, value[0], default, save = saveValue)
                             }
                         }
                         true
@@ -816,6 +831,8 @@ object SettingsHooks {
     internal fun showTextInput(
         act: Context, cl: ClassLoader, title: String, current: String, placeholder: String,
         onDismiss: (() -> Unit)? = null,
+        action: Pair<String, () -> Unit>? = null,
+        fetch: ((String) -> String)? = null,
         save: (String) -> Unit,
     ) {
         val input = EditText(act).apply {
@@ -836,18 +853,52 @@ object SettingsHooks {
         builderCls.getMethod("setNegativeButton", CharSequence::class.java, DialogInterface.OnClickListener::class.java)
             .invoke(builder, "取消", null)
         builderCls.getMethod("setPositiveButton", CharSequence::class.java, DialogInterface.OnClickListener::class.java)
-            .invoke(builder, "确定", null)
+            .invoke(builder, if (fetch == null) "确定" else "导入并替换", null)
+        if (action != null) {
+            builderCls.getMethod("setNeutralButton", CharSequence::class.java, DialogInterface.OnClickListener::class.java)
+                .invoke(builder, action.first, DialogInterface.OnClickListener { _, _ -> action.second() })
+        }
         val dialog = builderCls.getMethod("create").invoke(builder) as android.app.Dialog
+        var pending: Job? = null
         dialog.setOnShowListener {
             val ok = dialog.javaClass.getMethod("getButton", Int::class.javaPrimitiveType)
                 .invoke(dialog, -1) as android.widget.Button
             ok.setOnClickListener {
                 val text = input.text?.toString()?.trim() ?: ""
-                runCatching { save(text); dialog.dismiss() }
-                    .onFailure { input.error = if (it is IllegalArgumentException) it.message else "保存失败"; Trace.log("save text failed: $title", it) }
+                fun reportFailure(error: Throwable, fallback: String) {
+                    input.error = if (error is IllegalArgumentException) error.message else fallback
+                    // A source URL may contain credentials or a signed query string.
+                    if (fetch == null) Trace.log("save text failed: $title", error)
+                }
+                fun commit(value: String) {
+                    runCatching { save(value); dialog.dismiss() }
+                        .onFailure { reportFailure(it, "保存失败") }
+                }
+                if (fetch == null) {
+                    commit(text)
+                } else {
+                    ok.isEnabled = false
+                    input.isEnabled = false
+                    pending = CoroutineScope(Dispatchers.Main).launch {
+                        try {
+                            val value = withContext(Dispatchers.IO) { fetch(text) }
+                            if (dialog.isShowing) commit(value)
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Exception) {
+                            reportFailure(error, "获取 Tracker 列表失败，请检查网络和地址")
+                        } finally {
+                            ok.isEnabled = true
+                            input.isEnabled = true
+                        }
+                    }
+                }
             }
         }
-        if (onDismiss != null) dialog.setOnDismissListener { onDismiss() }
+        if (onDismiss != null || fetch != null) dialog.setOnDismissListener {
+            pending?.cancel()
+            onDismiss?.invoke()
+        }
         dialog.show()
     }
 
