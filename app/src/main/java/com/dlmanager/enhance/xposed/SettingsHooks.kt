@@ -760,8 +760,8 @@ object SettingsHooks {
         cls.getMethod("setTitle", CharSequence::class.java).invoke(pref, option.title)
         cls.getMethod("setSummary", CharSequence::class.java).invoke(pref, null)
         cls.getMethod("setSelectable", Boolean::class.javaPrimitiveType).invoke(pref, false)
-        ChoiceRow.bind(pref, option, current, choices, customKey, custom)
-
+        val context = parent.javaClass.getMethod("getContext").invoke(parent) as Context
+        ChoiceRow.bind(pref, option, current, choices, customKey, custom, context, cl)
     }
 
     /** 文本类条目（代理 / UA / Tracker 等）：点开输入框，允许清空 */
