@@ -31,7 +31,7 @@ import kotlinx.coroutines.withContext
  * 3. 「新建下载存储目录」（key `download_path`）点击 → 弹原生风格输入框，
  *    确认后写原生偏好 `download_path`（126.07 `T0/D.n()`、126.03.24 `S0/D.o()` 读取的 key）；
  * 4. 强制关闭信息流设置的所有功能（配置单例开关读 false/写丢弃），
- *    并强制 `D0/c.i()` = true —— 底栏与双页是页面框架，与信息流内容无关。
+ *    底栏与双页结构只在模块分页开启时启用。
  *
  * 混淆类/方法名全部经 {@link HostResolvers} 解析（两版锚点实测唯一命中），
  * 解析不到的 hook 直接跳过，不再因为某个版本类名不同而整个模块失效。
@@ -599,10 +599,14 @@ object SettingsHooks {
 
         addCheckBox(
             fragment, cl, KEY_SPLIT_PAGES, "下载中与已下载分为两页",
-            "关闭后恢复宿主原生的单页列表", v.splitPages, parent,
+            "关闭后合并为一页，并隐藏底部栏", v.splitPages, parent,
         ) { on ->
-            runCatching { Settings.update { it.splitPages = on } }
-            SplitPageHooks.invalidateSplitCache()
+            runCatching {
+                Settings.update { it.splitPages = on }
+                SplitPageHooks.invalidateSplitCache()
+                Class.forName("${ModuleRuntime.UI_PKG}.event.InfoFlowSettingEvent", false, cl)
+                    .getMethod("postEvent").invoke(null)
+            }.onFailure { Trace.log("split pages update FAIL: $it") }
         }
         addCheckBox(
             fragment, cl, keyOf("debug-log"), "调试日志",
@@ -760,8 +764,9 @@ object SettingsHooks {
         cls.getMethod("setTitle", CharSequence::class.java).invoke(pref, option.title)
         cls.getMethod("setSummary", CharSequence::class.java).invoke(pref, null)
         cls.getMethod("setSelectable", Boolean::class.javaPrimitiveType).invoke(pref, false)
+        val activity = fragment.javaClass.getMethod("getActivity").invoke(fragment) as? Activity ?: return
         val context = parent.javaClass.getMethod("getContext").invoke(parent) as Context
-        ChoiceRow.bind(pref, option, current, choices, customKey, custom, context, cl)
+        ChoiceRow.bind(pref, option, current, choices, customKey, custom, context, cl, activity)
     }
 
     /** 文本类条目（代理 / UA / Tracker 等）：点开输入框，允许清空 */
@@ -1186,11 +1191,11 @@ object SettingsHooks {
                 }.onFailure { Trace.log("infoflow setter hook FAIL ${dCls.name}.${m.name}: $it") }
             }
         }
-        // 页面框架开关：底栏与双页结构强制常在（与信息流内容无关）
+        // 复用宿主同一个入口控制底栏、热榜页和横滑；关闭时三者一起关闭。
         runCatching {
             val i = HostResolvers.bottomBarGate(cl) ?: return@runCatching
-            api.hook(i).intercept { true }
-            Trace.log("${i.declaringClass.name}.i() forced true (bottom bar & two pages)")
+            api.hook(i).intercept { SplitPageHooks.splitEnabled() }
+            Trace.log("${i.declaringClass.name}.${i.name}() bound to split pages")
         }.onFailure { Trace.log("bottom bar gate hook FAIL: $it") }
     }
 

@@ -45,7 +45,8 @@ internal object NativeTasks {
         if (entry.hostId >= 0) options.put("gid", (entry.hostId xor Long.MIN_VALUE).toULong().toString(16))
         when (entry.kind) {
             Kind.URI -> {
-                options.put("out", entry.name)
+                if (entry.automaticName) options.put("filename-hint", entry.name)
+                else options.put("out", entry.name)
                 entry.mediaMode?.let { options.put("media", it) }
                 // Xiaomi owns the torrent picker; do not start a duplicate
                 // swarm automatically when the user downloads its .torrent file.
@@ -66,7 +67,7 @@ internal object NativeTasks {
 
     private fun statusKeys(pieces: Boolean) =
         args("status", "totalLength", "completedLength", "downloadSpeed", "connections", "files", "errorMessage", "followedBy").apply {
-            if (pieces) put("bitfield").put("numPieces").put("pieceLength").put("media")
+            if (pieces) put("completedRanges").put("bitfield").put("numPieces").put("pieceLength").put("media")
         }
 
     fun status(gid: String, pieces: Boolean = false): JSONObject =

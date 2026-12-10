@@ -1,8 +1,9 @@
 package com.dlmanager.enhance.xposed
 
 import android.app.Activity
+import android.app.Application
 import android.content.Context
-import android.content.ContextWrapper
+import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
 import android.widget.RelativeLayout
@@ -54,16 +55,7 @@ import top.yukonga.miuix.kmp.theme.darkColorScheme
 import top.yukonga.miuix.kmp.theme.lightColorScheme
 import java.util.WeakHashMap
 
-/**
- * 标题下方的 Miuix 分段选择行（UI 与 2.0.1 发布版完全相同：GlassSegmentedTabRow + 齿轮叠层）。
- *
- * 与 2.0.1 的区别只在“什么时候创建组合”：
- * - 组合按 **选项** 建一次，并在页面构建时（[bind]）就挂进一个 0 尺寸的预热宿主跑完首帧，
- *   和宿主自己的控件一样，滑到该行时不需要再新建任何组合 —— 这是卡顿的根因；
- * - 组合策略为 [ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed]，
- *   在预热宿主与真实行之间搬运不会销毁组合；
- * - 点击仍由 Compose 的 GlassSegmentedTabRow 处理，和 2.0.1 一致。
- */
+/** 原样保留 Miuix 分段控件；预加载和组合的生命周期限定在设置页。 */
 internal object ChoiceRow {
     private const val CUSTOM_LABEL = "自定义"
     private const val CUSTOM_PREVIEW_MS = 250L
@@ -136,42 +128,65 @@ internal object ChoiceRow {
         }
     }
 
-    private val models = WeakHashMap<Any, Model>()
-    /** 每个选项一份常驻组合（预热后复用），不随条目回收销毁 */
-    private val holders = WeakHashMap<Model, Holder>()
-    /** 预热宿主：附着在窗口上的 0 尺寸容器，让组合在页面构建阶段就跑完首帧 */
-    private var preloadHost: FrameLayout? = null
-    private var preloadActivity: Activity? = null
+    private val pages = mutableMapOf<Activity, Page>()
+    private val holders = WeakHashMap<Any, Holder>()
 
-    /**
-     * 进程级共享 Recomposer。
-     *
-     * 每个组合各建一个 Recomposer 都要在主线程构造并启动一条重组协程，
-     * 首次挂载时会卡 30ms 以上。Compose 的常规做法是同一窗口内的多个 root
-     * 共享一个 Recomposer，这里照做：整个进程只建一次。
-     */
-    private var sharedRecomposer: Recomposer? = null
-
-    private fun sharedRecomposer(): Recomposer {
-        sharedRecomposer?.let { return it }
-        val dispatcher = AndroidUiDispatcher.CurrentThread
-        return Recomposer(dispatcher).also {
-            sharedRecomposer = it
-            CoroutineScope(dispatcher).launch { it.runRecomposeAndApplyChanges() }
+    private class Page(private val activity: Activity) : Application.ActivityLifecycleCallbacks {
+        private val dispatcher = AndroidUiDispatcher.CurrentThread
+        val recomposer = Recomposer(dispatcher)
+        private val runner = CoroutineScope(dispatcher).launch { recomposer.runRecomposeAndApplyChanges() }
+        val preferences = mutableSetOf<Any>()
+        private val host = FrameLayout(activity).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
+
+        init {
+            activity.application.registerActivityLifecycleCallbacks(this)
+        }
+
+        fun prewarm(view: ComposeView) {
+            val root = activity.findViewById<View>(android.R.id.content) as? FrameLayout ?: return
+            if (host.parent == null) root.addView(host, FrameLayout.LayoutParams(0, 0))
+            host.addView(view, FrameLayout.LayoutParams(-1, -2))
+        }
+
+        override fun onActivityDestroyed(activity: Activity) {
+            if (activity !== this.activity) return
+            activity.application.unregisterActivityLifecycleCallbacks(this)
+            pages.remove(activity)
+            preferences.forEach { holders.remove(it)?.dispose() }
+            preferences.clear()
+            (host.parent as? ViewGroup)?.removeView(host)
+            recomposer.cancel()
+            runner.cancel()
+        }
+
+        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+        override fun onActivityStarted(activity: Activity) = Unit
+        override fun onActivityResumed(activity: Activity) = Unit
+        override fun onActivityPaused(activity: Activity) = Unit
+        override fun onActivityStopped(activity: Activity) = Unit
+        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
     }
 
     fun bind(
         pref: Any, option: Options.Option, current: String, choices: List<Pair<String, String>>,
-        customKey: String?, custom: String, context: Context, cl: ClassLoader,
+        customKey: String?, custom: String, context: Context, cl: ClassLoader, activity: Activity,
     ) {
         val model = Model(option, choices, current, customKey, custom, cl)
-        models[pref] = model
-        // 页面构建阶段就把组合建好并跑完首帧，滑到该行时不再有创建开销
-        holders[model] = Holder(context, model).also { prewarm(it) }
+        // onCreatePreferences 与 onStart 都会重建设置项，同一个 preference 不再创建第二个控件。
+        holders[pref]?.let {
+            it.model = model
+            return
+        }
+        val page = pages.getOrPut(activity) { Page(activity) }
+        val holder = Holder(context, model, page.recomposer)
+        holders[pref] = holder
+        page.preferences.add(pref)
+        page.prewarm(holder.compose)
     }
 
-    private class Holder(val context: Context, val model: Model) {
+    private class Holder(context: Context, model: Model, recomposer: Recomposer) {
         private class ChoiceOwner : SavedStateRegistryOwner {
             val registry = LifecycleRegistry(this)
             override val lifecycle: Lifecycle get() = registry
@@ -184,38 +199,27 @@ internal object ChoiceRow {
             }
         }
 
-        val owner = ChoiceOwner()
+        private val owner = ChoiceOwner()
+        var model by mutableStateOf(model)
 
         val compose = ComposeView(context).apply {
             setViewTreeLifecycleOwner(owner)
             setViewTreeSavedStateRegistryOwner(owner)
-            // 搬动父容器不销毁组合；只有宿主窗口销毁才释放
-            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
-            setParentCompositionContext(sharedRecomposer())
+            // RecyclerView 回收或换绑不销毁组合，设置页退出时统一释放。
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnLifecycleDestroyed(owner.registry))
+            setParentCompositionContext(recomposer)
             setContent {
                 val dark = isSystemInDarkTheme()
                 MiuixTheme(colors = if (dark) darkColorScheme() else lightColorScheme()) {
-                    SegmentedRowContent(model, this@apply)
+                    SegmentedRowContent(this@Holder.model, this@apply)
                 }
             }
         }
-    }
 
-    /** 预热：把组合放进窗口内的 0 尺寸宿主，立即完成首次组合与测量 */
-    private fun prewarm(holder: Holder) {
-        val activity = holder.context.findActivity() ?: return
-        if (preloadActivity !== activity || preloadHost?.isAttachedToWindow != true) {
-            val root = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
-            val host = FrameLayout(activity)
-            // 参与测量但不显示：0×0 尺寸，不影响页面布局
-            root.addView(host, FrameLayout.LayoutParams(0, 0))
-            preloadHost = host
-            preloadActivity = activity
-        }
-        val host = preloadHost ?: return
-        if (holder.compose.parent !== host) {
-            (holder.compose.parent as? ViewGroup)?.removeView(holder.compose)
-            host.addView(holder.compose, FrameLayout.LayoutParams(-1, -2))
+        fun dispose() {
+            owner.registry.currentState = Lifecycle.State.DESTROYED
+            compose.disposeComposition()
+            (compose.parent as? ViewGroup)?.removeView(compose)
         }
     }
 
@@ -229,24 +233,20 @@ internal object ChoiceRow {
             val result = chain.proceed()
             runCatching {
                 if (row == null) return@runCatching
-                val model = models[chain.getThisObject()]
+                val holder = holders[chain.getThisObject()]
                 val wrapper = row.findViewWithTag<FrameLayout>(MARKER)
-                if (model == null) {
-                    // 这一行被回收去放普通条目了：把组合挪回预热宿主，行内容器移除
-                    wrapper?.let { w ->
-                        (w.getChildAt(0) as? View)?.let { c ->
-                            holders.values.firstOrNull { it.compose === c }?.let { prewarm(it) }
-                        }
-                        (w.parent as? ViewGroup)?.removeView(w)
+                if (holder == null) {
+                    if (wrapper != null) {
+                        wrapper.removeAllViews()
+                        (wrapper.parent as? ViewGroup)?.removeView(wrapper)
+                        arrow(row)?.visibility = View.VISIBLE
                     }
-                    arrow(row)?.visibility = View.VISIBLE
                     return@runCatching
                 }
-                val holder = holders[model] ?: return@runCatching
                 val title = row.findViewById<View>(android.R.id.title) ?: return@runCatching
                 val parent = title.parent as? RelativeLayout ?: error("Native title container missing")
-                if (wrapper == null || wrapper.parent !== parent) {
-                    val w = wrapper ?: FrameLayout(row.context).apply { tag = MARKER }
+                val w = wrapper ?: FrameLayout(row.context).apply { tag = MARKER }
+                if (w.parent !== parent) {
                     (w.parent as? ViewGroup)?.removeView(w)
                     val params = RelativeLayout.LayoutParams(-1, -2).apply {
                         addRule(RelativeLayout.BELOW, android.R.id.title)
@@ -254,10 +254,11 @@ internal object ChoiceRow {
                         topMargin = (8 * row.resources.displayMetrics.density).toInt()
                     }
                     parent.addView(w, params)
-                    if (holder.compose.parent !== w) {
-                        (holder.compose.parent as? ViewGroup)?.removeView(holder.compose)
-                        w.addView(holder.compose, FrameLayout.LayoutParams(-1, -2))
-                    }
+                }
+                if (holder.compose.parent !== w) {
+                    w.removeAllViews()
+                    (holder.compose.parent as? ViewGroup)?.removeView(holder.compose)
+                    w.addView(holder.compose, FrameLayout.LayoutParams(-1, -2))
                 }
                 arrow(row)?.visibility = View.GONE
                 row.isClickable = false
@@ -274,15 +275,6 @@ internal object ChoiceRow {
     private fun arrow(row: View): View? {
         val id = row.resources.getIdentifier("arrow_right", "id", row.context.packageName)
         return if (id != 0) row.findViewById(id) else null
-    }
-
-    private fun Context.findActivity(): Activity? {
-        var current: Context? = this
-        while (current is ContextWrapper) {
-            if (current is Activity) return current
-            current = current.baseContext
-        }
-        return current as? Activity
     }
 
     @Composable

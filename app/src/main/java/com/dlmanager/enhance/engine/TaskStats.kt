@@ -43,6 +43,39 @@ object TaskStats {
             return@apply
         }
         val length = status.optLong("totalLength")
+        if (length <= 0) return@apply
+        status.optJSONArray("completedRanges")?.let { ranges ->
+            // Native HTTP reports coalesced byte ranges, not sampled piece buckets.
+            val spans = ArrayList<LongRange>()
+            val states = ArrayList<Int>()
+            var cursor = 0L
+            for (i in 0 until ranges.length()) {
+                val range = ranges.getJSONArray(i)
+                val begin = range.getLong(0).coerceIn(cursor, length)
+                val end = range.getLong(1).coerceIn(begin, length)
+                if (end == begin) continue
+                if (cursor < begin) {
+                    spans += cursor until begin
+                    states += 0
+                }
+                spans += begin until end
+                states += 3
+                cursor = end
+            }
+            if (cursor < length) {
+                spans += cursor until length
+                states += 0
+            }
+            putBoolean("found", true)
+            putBoolean("completed", status.optString("status") == "complete")
+            putLongArray("starts", LongArray(spans.size) { spans[it].first })
+            putLongArray("ends", LongArray(spans.size) { spans[it].last })
+            putLongArray("currents", LongArray(spans.size) { if (states[it] == 3) spans[it].last + 1 else spans[it].first })
+            putIntArray("statuses", states.toIntArray())
+            putInt("active", status.optInt("connections"))
+            putInt("configured", configured)
+            return@apply
+        }
         val piece = status.optLong("pieceLength")
         val count = status.optLong("numPieces")
         val bits = status.optString("bitfield")

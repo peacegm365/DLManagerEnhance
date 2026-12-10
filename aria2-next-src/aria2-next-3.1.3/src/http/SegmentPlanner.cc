@@ -135,38 +135,29 @@ std::optional<Range> SegmentPlanner::assign(int id)
 
 std::optional<Range> SegmentPlanner::split(int id)
 {
+  // AB Download Manager fills a free lane by halving the largest remaining
+  // splittable part. Here receive() already enforces the shortened boundary.
   const auto typical = typicalSpeed();
   Worker* victim = nullptr;
-  double longest = 0;
+  int64_t longest = 0;
   for (auto& [other, worker] : workers_) {
     const auto remaining = worker.end - worker.position;
-    const auto speed = expectedSpeed(worker, typical);
-    if (worker.end == unbounded || remaining < 2 * minSplitFor(speed)) {
+    const auto least = minSplitFor(expectedSpeed(worker, typical));
+    if (worker.end == unbounded || remaining / 2 < least) {
       continue;
     }
-    // Unknown speeds compare by size; any measured speed beats none.
-    const auto time = speed > 0 ? remaining / speed : remaining * 1e-3;
-    if (!victim || time > longest) {
+    if (remaining > longest) {
       victim = &worker;
-      longest = time;
+      longest = remaining;
     }
   }
   if (!victim) {
     return std::nullopt;
   }
-  // The new connection takes the tail of the range that would finish last,
-  // cut where both are expected to finish together. A slow connection keeps
-  // only the head it can still deliver in that time, so its tail is not
-  // duplicated (race) but handed over (rayburst#762).
   auto& target = *victim;
-  const auto remaining = target.end - target.position;
-  const auto own = expectedSpeed(target, typical);
-  const auto fresh = typical > 0 ? typical : own;
-  const auto share = own > 0 && fresh > 0 ? own / (own + fresh) : 0.5;
-  const auto least = minSplitFor(own);
-  auto cut = target.position + static_cast<int64_t>(remaining * share);
-  cut = std::clamp(cut, target.position + least, target.end - least);
-  if (cut - cut % alignment > target.position + least) {
+  const auto least = minSplitFor(expectedSpeed(target, typical));
+  auto cut = target.position + longest / 2 + longest % 2;
+  if (cut - cut % alignment >= target.position + least) {
     cut -= cut % alignment;
   }
   const Range range{cut, target.end};

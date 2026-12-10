@@ -1,4 +1,3 @@
-## DLManagerEnhance 2.0.2 · Aria2 Next
+## DLManagerEnhance 2.0.3 · Aria2 Next
 
-- 再次尝试修复「BitTorrent」「媒体」「文件」三个页面进入时闪退或退回上一页的问题。
-- 分段切换控件的组合改为在页面构建时预加载，滑到该行不再需要现场创建，消除滑动过程中的卡顿。
+修复若干bug

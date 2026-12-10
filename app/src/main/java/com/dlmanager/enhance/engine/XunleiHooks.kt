@@ -30,6 +30,7 @@ object XunleiHooks {
     private val xlCurrentTid = ThreadLocal<Long>()
     private val currentHostId = ThreadLocal<Long>()
     private val currentRequestedName = ThreadLocal<String>()
+    private val currentFreshDownload = ThreadLocal<Boolean>()
     private val currentMediaMode = ThreadLocal<String>()
     private val nativeThreadInfo = ThreadLocal<Any>()
     private val currentThirdPartyCaller = ThreadLocal<Boolean>()
@@ -110,6 +111,7 @@ object XunleiHooks {
                         currentHostId.get() ?: -1L,
                         currentRequestedName.get(),
                         currentMediaMode.get(),
+                        currentFreshDownload.get() == true,
                     )
                 }.onFailure { Trace.log("createP2spTask body failed", it) }.getOrDefault(1)
             }
@@ -325,6 +327,28 @@ object XunleiHooks {
             Trace.log("hooked getDownloadHeader")
         }.onFailure { Trace.log("hook getDownloadHeader failed", it) }
 
+        // Some responses do not return a path within the host's initial header polling window.
+        runCatching {
+            val thread = Class.forName(THREAD_CLS, false, cl)
+            val report = thread.getDeclaredMethod("reportTaskAndProgress", stateCls, taskInfoCls)
+            val destination = thread.getDeclaredField("mDownloadDestFile").apply { isAccessible = true }
+            val update = Class.forName(DOWNLOAD_THREAD_CLS, false, cl)
+                .getDeclaredMethod("updateDatabaseFromHeaders", stateCls)
+            val path = stateCls.getField("mFilename")
+            api.hook(report).intercept { chain ->
+                val self = chain.getThisObject()
+                val state = chain.getArg(0)
+                val tid = xlCurrentTid.get() ?: -1L
+                if (state != null) runCatching {
+                    if (Bridge.applyResolvedPath(tid, state)) {
+                        destination.set(self, File(path.get(state) as String))
+                        update.invoke(self, state)
+                    }
+                }.onFailure { Trace.log("update resolved download path failed", it) }
+                chain.proceed()
+            }
+        }.onFailure { Trace.log("resolved download path hook failed", it) }
+
         // 8) startTask(State)：记录宿主任务 id 与发起方
         runCatching {
             val threadCls = Class.forName(THREAD_CLS, false, cl)
@@ -339,13 +363,15 @@ object XunleiHooks {
                 currentCallerPkg.set(callerPkg)
                 currentThirdPartyCaller.set(thirdParty)
                 Trace.log("startTask(State) hostId=$hostId pkg=$callerPkg from=$downloadFrom engine=" + (if (thirdParty) "module" else "native"))
+                val continuing = runCatching { state?.javaClass?.getField("mContinuingDownload")?.getBoolean(state) }
+                    .getOrNull()
+                currentFreshDownload.set(continuing == false)
                 val requestedName = runCatching {
                     val info = Class.forName(DOWNLOAD_THREAD_CLS, false, cl)
                         .getDeclaredField("mInfo").apply { isAccessible = true }.get(chain.getThisObject())
                     val hint = info?.javaClass?.getField("mHint")?.get(info) as? String
                     val uri = hint?.let { android.net.Uri.parse(it) }
-                    val continuing = state?.javaClass?.getField("mContinuingDownload")?.getBoolean(state) ?: false
-                    if (!continuing && uri?.scheme == "file") uri.lastPathSegment else null
+                    if (continuing == false && uri?.scheme == "file") uri.lastPathSegment else null
                 }.getOrNull()
                 if (!requestedName.isNullOrBlank()) currentRequestedName.set(requestedName) else currentRequestedName.remove()
                 if (thirdParty && state != null) {
@@ -356,7 +382,7 @@ object XunleiHooks {
                 try {
                     chain.proceed()
                 } finally {
-                    currentHostId.remove(); currentRequestedName.remove(); currentMediaMode.remove()
+                    currentHostId.remove(); currentRequestedName.remove(); currentMediaMode.remove(); currentFreshDownload.remove()
                     currentThirdPartyCaller.remove(); currentCallerPkg.remove()
                 }
             }

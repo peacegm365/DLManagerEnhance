@@ -2439,6 +2439,16 @@ void HttpTask::status(json::object& out, const StatusKeys& keys) const
   if (length <= 0) {
     return;
   }
+  if (keys.want("completedRanges")) {
+    const auto ranges = planner_.received().ranges();
+    if (ranges.size() <= 4096) {
+      json::array completed;
+      for (const auto& [begin, end] : ranges) {
+        completed.emplace_back(json::array{begin, end});
+      }
+      out["completedRanges"] = std::move(completed);
+    }
+  }
   // A coarse completion map for progress bars.
   int64_t pieceLength = 1 << 20;
   while ((length + pieceLength - 1) / pieceLength > 4096) {

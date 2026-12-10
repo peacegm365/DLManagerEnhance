@@ -40,6 +40,8 @@ object Bridge {
     ) {
         internal var kind = NativeTasks.Kind.URI
         internal var mediaMode: String? = null
+        internal var automaticName = false
+        @Volatile internal var resolvedPath: String? = null
         @Volatile internal var nativeGid: String? = null
         @Volatile internal var metadataLength = -1L
         @Volatile internal var nativeFiles = org.json.JSONArray()
@@ -95,6 +97,7 @@ object Bridge {
         hostId: Long,
         requestedName: String?,
         mediaMode: String?,
+        freshDownload: Boolean,
     ): Int = runCatching {
         if (reloading) return LXL_FAIL
         attach(context ?: appCtx ?: return LXL_FAIL)
@@ -123,11 +126,16 @@ object Bridge {
         if (name.isNullOrBlank()) name = Names.fromUrl(url) ?: "download_${System.currentTimeMillis()}"
         if (Names.isGenerated(name)) name = Names.fromUrl(url) ?: name
         // 宿主对话框里用户显式给的文件名优先，绝不按 URL 覆盖
-        requestedName?.takeIf { Names.isValid(it) }?.let { name = it }
+        val customName = requestedName?.takeIf(Names::isValid)
+        if (customName != null) name = customName
         name = Names.sanitize(name, "download_${System.currentTimeMillis()}")
 
         val tid = tidGen.incrementAndGet()
-        val entry = TaskEntry(url, name!!, folder!!, hostId).apply { this.mediaMode = mediaMode }
+        val entry = TaskEntry(url, name, folder!!, hostId).apply {
+            this.mediaMode = mediaMode
+            automaticName = freshDownload && customName == null && mediaMode == null &&
+                (url.startsWith("http://", true) || url.startsWith("https://", true))
+        }
         str(param, "mCookie")?.takeIf { it.isNotBlank() }?.let { entry.headers["Cookie"] = it }
         str(param, "mRefUrl")?.takeIf { it.isNotBlank() }?.let { entry.headers["Referer"] = it }
         val user = str(param, "mUser")
@@ -258,7 +266,8 @@ object Bridge {
                 }
                 if (entry.kind != NativeTasks.Kind.URI) return@runCatching LXL_FAIL
                 val headers = if (entry.headers.isEmpty()) null else HashMap(entry.headers)
-                val id = Engine.addTask(entry.url, entry.folder, entry.name, headers, null, entry.pendingSpeedLimit, entry.hostId)
+                val id = Engine.addTask(entry.url, entry.folder, entry.name, headers, null, entry.pendingSpeedLimit, entry.hostId,
+                    automaticName = entry.automaticName)
                 if (id < 0) {
                     Trace.log("startTask: engine rejected tid=$tid")
                     return@runCatching LXL_FAIL
@@ -429,9 +438,19 @@ object Bridge {
         setField(info, "mDownloadSize", if (length >= 0) length else status.optLong("completedLength"))
         setField(info, "mFileSize", if (length >= 0) length else status.optLong("totalLength", -1))
         setField(info, "mDownloadSpeed", status.optLong("downloadSpeed"))
-        setField(info, "mFileName", status.optJSONArray("files")?.optJSONObject(0)?.optString("path")
-            ?.takeIf(String::isNotBlank)?.let { File(it).name } ?: entry.name)
+        val file = status.optJSONArray("files")?.optJSONObject(0)?.optString("path")?.takeIf(String::isNotBlank)
+        if (entry.automaticName && file != null) entry.resolvedPath = file
+        setField(info, "mFileName", file?.let { File(it).name } ?: entry.name)
         return LXL_SUCCESS
+    }
+
+    internal fun applyResolvedPath(tid: Long, state: Any): Boolean {
+        val entry = tasks[tid]?.takeIf { it.automaticName } ?: return false
+        val path = entry.resolvedPath ?: Engine.task(entry.engineId)?.takeIf { it.nameResolved }?.path?.absolutePath
+            ?: return false
+        if (str(state, "mFilename") == path) return false
+        setField(state, "mFilename", path)
+        return true
     }
 
     /** 下载头阶段：回填长度，避免宿主自己 HEAD 拿到与 Range 不一致的大小 */

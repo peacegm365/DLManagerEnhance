@@ -4,16 +4,15 @@
 
 Without the native library, the module runs a reduced Kotlin port in the Xiaomi DownloadProvider process.
 `Engine.kt` adapts the parallel HTTP/1.1 transport choice from aria2-next 3.1.3
-`src/http/HttpTask.cc` and the longest-remaining-time tail split from
-`src/http/SegmentPlanner.cc`. The transport is OkHttp, not libcurl or the
+`src/http/HttpTask.cc`. The transport is OkHttp, not libcurl or the
 upstream C++ executable. Original source: https://github.com/AnInsomniacy/aria2-next
 
-Workers take non-overlapping ranges. When a worker finishes and a remaining
-range is large enough to split, it takes over that tail. The original response
-may extend past the new ownership boundary, but only bytes still owned by that
-worker are written. The response is validated against the original request,
-then final publication requires contiguous complete parts. Pause, resume and
-progress use the existing provider bridge.
+Both engines use the AB Download Manager scheduling rule: when a connection
+becomes free, split the largest eligible remaining range in half. The original
+response may extend past the new ownership boundary, but only bytes still owned
+by that worker are written. In the Kotlin fallback, the response is validated
+against the original request, then final publication requires contiguous
+complete parts. Pause, resume and progress use the existing provider bridge.
 
 This fallback omits duplicate endgame racing, mirror selection, CLI/RPC and
 other protocols. A plain APK build without `aria2JniLibs` only ships the fallback.

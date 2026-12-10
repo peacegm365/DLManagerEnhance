@@ -6,6 +6,7 @@ import android.content.Intent
 import android.os.Bundle
 import android.view.View
 import android.widget.EditText
+import androidx.core.widget.doAfterTextChanged
 import android.widget.LinearLayout
 import android.widget.TextView
 import io.github.libxposed.api.XposedInterface
@@ -74,7 +75,6 @@ object NewDownloadHooks {
             act.runOnUiThread {
                 runCatching {
                     showConfirmDialog(act, cl, url!!)
-                    act.finish()
                 }.onFailure {
                     Trace.log("3rd-party dialog FAIL: $it")
                     // 兜底：弹窗失败则走原生
@@ -182,9 +182,7 @@ private fun showConfirmDialog(act: Activity, cl: ClassLoader, url: String) {
         content.addView(urlEdit as android.view.View, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(act, 4) })
-        // 文件名输入框（单行，点击可修改）——从 URL 推断默认文件名
-        val defaultName = fileNameFromUrl(url)
-        val nameEdit = makeMiuixEditText(act, cl, defaultName, "文件名", singleLine = true)
+        val nameEdit = makeMiuixEditText(act, cl, "", "文件名", singleLine = true) as EditText
         content.addView(nameEdit as android.view.View, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(act, 12) })
@@ -198,35 +196,9 @@ private fun showConfirmDialog(act: Activity, cl: ClassLoader, url: String) {
         content.addView(sizeView, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
-        // 异步获取文件大小（HEAD 请求 Content-Length）
-        fetchFileSize(url) { size, serverName ->
-            act.runOnUiThread {
-                runCatching {
-                    sizeView.text = if (size > 0) "大小: ${formatFileSize(size)}" else "大小: 未知"
-                    val editor = nameEdit as EditText
-                    if (serverName != null && editor.text.toString() == defaultName) editor.setText(serverName)
-                }
-            }
-        }
-        val listenerCls = Class.forName("android.content.DialogInterface\$OnClickListener", false, cl)
-        val ok = Proxy.newProxyInstance(cl, arrayOf(listenerCls)) { _, method, args ->
-            if (method.name == "onClick") {
-                runCatching { (args?.get(0) as? DialogInterface)?.dismiss() }
-                val etCls = Class.forName("miuix.androidbasewidget.widget.EditText", false, cl)
-                val finalUrl = runCatching {
-                    val text = etCls.getMethod("getText").invoke(urlEdit)
-                    text?.toString()?.trim()?.ifBlank { url } ?: url
-                }.getOrDefault(url)
-                // 读文件名输入框（用于 setAppointName，让下载中列表显示真实文件名而非「未知文件」/序号）
-                val finalName = runCatching {
-                    val text = etCls.getMethod("getText").invoke(nameEdit)
-                    text?.toString()?.trim()?.ifBlank { fileNameFromUrl(finalUrl) }
-                        ?: fileNameFromUrl(finalUrl)
-                }.getOrDefault(fileNameFromUrl(finalUrl))
-                runCatching { onConfirm(act, cl, finalUrl, finalName) }
-            }
-            null
-        }
+        val urlInput = urlEdit as EditText
+        fun downloadUrl() = urlInput.text.toString().trim().ifBlank { url }
+        val listenerCls = DialogInterface.OnClickListener::class.java
         val cancel = Proxy.newProxyInstance(cl, arrayOf(listenerCls)) { _, method, args ->
             if (method.name == "onClick") {
                 runCatching { (args?.get(0) as? DialogInterface)?.dismiss() }
@@ -238,14 +210,60 @@ private fun showConfirmDialog(act: Activity, cl: ClassLoader, url: String) {
         builderCls.getMethod("setView", Class.forName("android.view.View", false, cl))
             .invoke(builder, content)
         builderCls.getMethod("setPositiveButton", CharSequence::class.java, listenerCls)
-            .invoke(builder, "新建下载", ok)
+            .invoke(builder, "新建下载", null)
         builderCls.getMethod("setNegativeButton", CharSequence::class.java, listenerCls)
             .invoke(builder, "取消", cancel)
-        val dialog = builderCls.getMethod("show").invoke(builder)
-        runCatching {
-            val dialogObj = dialog as android.app.Dialog
-            dialogObj.setOnDismissListener { synchronized(shown) { shown.remove(act) } }
+        val dialog = builderCls.getMethod("create").invoke(builder) as android.app.Dialog
+        dialog.setOnDismissListener { synchronized(shown) { shown.remove(act) } }
+        dialog.setOnCancelListener { act.finish() }
+        var userEditedName = false
+        var updatingName = false
+        fun showName(name: String) {
+            updatingName = true
+            nameEdit.setText(name)
+            updatingName = false
         }
+        nameEdit.doAfterTextChanged { if (!updatingName) userEditedName = true }
+        var queryId = 0
+        fun resolveMetadata() {
+            val target = downloadUrl()
+            val id = ++queryId
+            if (!userEditedName) showName(fileNameFromUrl(target))
+            if (!target.startsWith("http://", true) && !target.startsWith("https://", true)) {
+                sizeView.text = "大小: 未知"
+                return
+            }
+            sizeView.text = "大小: 获取中..."
+            fetchFileSize(target) { size, serverName ->
+                act.runOnUiThread {
+                    if (dialog.isShowing && id == queryId && target == downloadUrl()) {
+                        sizeView.text = if (size > 0) "大小: ${formatFileSize(size)}" else "大小: 未知"
+                        if (!userEditedName && serverName != null) showName(serverName)
+                    }
+                }
+            }
+        }
+        dialog.setOnShowListener {
+            val button = dialog.javaClass.getMethod("getButton", Int::class.javaPrimitiveType)
+                .invoke(dialog, DialogInterface.BUTTON_POSITIVE) as View
+            button.setOnClickListener {
+                val target = downloadUrl()
+                val typed = nameEdit.text.toString().trim().takeIf { userEditedName && it.isNotEmpty() }
+                val name = typed?.let { com.dlmanager.enhance.engine.Names.sanitize(it, fileNameFromUrl(target)) }
+                    ?: if (target.startsWith("http://", true) || target.startsWith("https://", true)) null
+                    else fileNameFromUrl(target)
+                dialog.dismiss()
+                onConfirm(act, cl, target, name)
+            }
+            val resolve = Runnable { if (dialog.isShowing) resolveMetadata() }
+            urlInput.doAfterTextChanged {
+                ++queryId
+                urlInput.removeCallbacks(resolve)
+                urlInput.postDelayed(resolve, 300)
+            }
+            resolveMetadata()
+        }
+        dialog.show()
         Trace.log("confirm dialog shown url=$url")
     }
     /** miuix 原生 EditText（带框，单行）——对齐下载管理对话框输入框样式 */
@@ -363,7 +381,7 @@ private fun showConfirmDialog(act: Activity, cl: ClassLoader, url: String) {
      *
      * **不再兜底调 n(url)**：n() 的查重链会误判「已存在」弹原生窗口又消失，属于已知坏路径。
      */
-    private fun onConfirm(act: Activity, cl: ClassLoader, url: String, name: String) {
+    private fun onConfirm(act: Activity, cl: ClassLoader, url: String, name: String?) {
         runCatching {
             directEnqueue(act, cl, url, name)
             Trace.log("direct enqueue ok url=$url name=$name")
@@ -382,7 +400,7 @@ private fun showConfirmDialog(act: Activity, cl: ClassLoader, url: String) {
         }
     }
     /** 直接入队（照搬 A0/a$a.run() 原生序列，纯反射调用 Provider SDK） */
-    private fun directEnqueue(ctx: Context, cl: ClassLoader, url: String, name: String) {
+    private fun directEnqueue(ctx: Context, cl: ClassLoader, url: String, name: String?) {
         val uriCls = Class.forName("android.net.Uri", false, cl)
         val uri = uriCls.getMethod("parse", String::class.java).invoke(null, url)
         val reqCls = Class.forName("com.xiaomi.android.app.downloadmanager.MiuiDownloadManager\$Request", false, cl)
@@ -394,27 +412,14 @@ private fun showConfirmDialog(act: Activity, cl: ClassLoader, url: String) {
         reqCls.getMethod("setNotificationVisibility", Int::class.javaPrimitiveType).invoke(req, 1)
         // setExtra("download_from=1") —— 对齐 A0/h.b(1, callingPkg) 的 download_from=1 段
         reqCls.getMethod("setExtra", String::class.java).invoke(req, "download_from=1")
-        // setAppointName(name) → ContentValues "appointname" 列：**Provider 校验拒绝**（trace 证实
-        // SecurityException: Invalid columns in request: appointname），故不用。
-        // setTitle(name) → "title" 列：通知栏标题用（DownloadNotifier.getDownloadTitle 读 mTitle），
-        // 但下载中列表读的是 _data AS local_filename（落盘路径），title 不影响列表显示。
-        runCatching { reqCls.getMethod("setTitle", CharSequence::class.java).invoke(req, name) }
-            .onFailure { Trace.log("setTitle FAIL: $it") }
-        // setDestinationInExternalPublicDir(DIRECTORY_DOWNLOADS, name) —— 文件名入队时就定死。
-        // toContentValues 走 destination=4 + hint=name（**不含 "/"**），chooseFilename 直接把
-        // hint 当文件名（hint 优先级最高且不含 "/" 时取原值），_data 从一开始就带正确文件名，
-        // 列表下载中/下载后都显示真实文件名；通知栏读 title（已 setTitle）。
-        // 之前不设 destination → destination=2 + hint 为空 → chooseFilename 从 URL 取（query 巨长）
-        // → 下载中显示 URL；下载完成后 _data 写回才正常。
-        runCatching {
-            val envCls = Class.forName("android.os.Environment", false, cl)
-            val dirDl = envCls.getField("DIRECTORY_DOWNLOADS").get(null) as String
-            reqCls.getMethod(
-                "setDestinationInExternalPublicDir",
-                String::class.java, String::class.java
-            ).invoke(req, dirDl, name)
-        }.onFailure { Trace.log("setDestination FAIL: $it") }
-        // MiuiDownloadManager 构造(Context)（q0/a.a(Context) 是单例包装，等价直接 new）
+        // Only a user-supplied HTTP name becomes a fixed destination.
+        // Otherwise the download response, not this dialog's HEAD request, names the file.
+        if (name != null) {
+            reqCls.getMethod("setTitle", CharSequence::class.java).invoke(req, name)
+            reqCls.getMethod("setDestinationInExternalPublicDir", String::class.java, String::class.java)
+                .invoke(req, android.os.Environment.DIRECTORY_DOWNLOADS, name)
+        }
+        // MiuiDownloadManager 构造(Context)
         val dmCls = Class.forName("com.xiaomi.android.app.downloadmanager.MiuiDownloadManager", false, cl)
         val dm = dmCls.getConstructor(Context::class.java).newInstance(ctx.applicationContext)
         dmCls.getMethod("enqueue", reqCls).invoke(dm, req)

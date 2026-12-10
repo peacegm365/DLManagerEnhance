@@ -48,8 +48,6 @@ object Engine {
     class Segment(val from: Long, @Volatile var to: Long, @Volatile var current: Long) {
         // Accessed under the task's segment lock by the writer and planner.
         internal var pending: Int = 0
-        internal var startedAt: Long = 0L
-        internal var startedFrom: Long = from
         val length: Long get() = if (to >= from) to - from + 1 else 0
         /** 0 未开始 / 1 连接中 / 2 接收数据 / 3 完成 / 4 失败 */
         @Volatile var status: Int = 0
@@ -64,6 +62,8 @@ object Engine {
         var name: String,
         val headers: Map<String, String>?,
     ) {
+        @Volatile internal var nameResolved = false
+        internal var automaticName = false
         @Volatile var state: State = State.IDLE
         @Volatile var total: Long = -1L
         @Volatile var speed: Long = 0L
@@ -201,6 +201,7 @@ object Engine {
         connections: Int?,
         speedLimit: Long,
         hostId: Long,
+        automaticName: Boolean = false,
     ): Long {
         val ctx = appContext ?: return -1L
         ensureInit(ctx)
@@ -222,6 +223,7 @@ object Engine {
             val configuredDir = settings.get("dir").trim()
             val targetFolder = if (configuredDir.startsWith("/")) configuredDir else folder
             val t = Task(id, hostId, url, targetFolder, name, headers)
+            t.automaticName = automaticName
             t.configuredConnections = connections ?: settings.int("max-connection-per-server")
             val limit = if (speedLimit > 0) speedLimit else settings.bytes("max-download-limit")
             if (limit > 0) taskBuckets.getOrPut(id) { Bucket() }.limit = limit
@@ -231,7 +233,7 @@ object Engine {
         if (hostId >= 0) rememberTask(hostId, task.id)
         runCatching { File(task.folder).mkdirs() }
         // aria2: allow-overwrite / auto-file-renaming 决定同名文件的处理方式
-        task.name = resolveConflict(File(task.folder, task.name))
+        if (!automaticName) task.name = resolveConflict(File(task.folder, task.name))
         Trace.log("addTask id=${task.id} host=$hostId name=${task.name}")
         launch(task)
         save()
@@ -317,8 +319,6 @@ object Engine {
                                 ?: if (parallel) splitTail(task) else null
                             next?.apply {
                                 status = 1
-                                startedAt = System.nanoTime()
-                                startedFrom = current
                             }
                         } ?: break
                         downloadSegment(task, seg, partFile(task, seg), http)
@@ -345,6 +345,7 @@ object Engine {
 
     /** Range 探测总长与分段支持（等价 aria2 的 HEAD/Range 探测） */
     private fun probe(task: Task) {
+        var serverName: String? = null
         fun attempt(useRange: Boolean): Pair<Long, Boolean>? {
             val builder = Request.Builder().url(task.url)
             applyHeaders(builder, task)
@@ -352,6 +353,9 @@ object Engine {
             val request = builder.build()
             return runCatching {
                 client(task).newCall(request).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        serverName = Names.fromContentDisposition(resp.header("Content-Disposition"))?.takeIf(Names::isValid)
+                    }
                     if (resp.code == 206) {
                         if (!useRange) return@use null
                         val range = contentRange.matchEntire(resp.header("Content-Range").orEmpty())
@@ -366,6 +370,10 @@ object Engine {
             }.onFailure { Trace.log("probe ${task.id} failed: $it") }.getOrNull()
         }
         val result = attempt(true) ?: attempt(false)
+        if (task.automaticName && !task.nameResolved) {
+            task.name = resolveConflict(File(task.folder, serverName ?: task.name))
+            task.nameResolved = true
+        }
         if (result != null) {
             task.total = result.first
             task.rangeSupported = result.second
@@ -406,30 +414,18 @@ object Engine {
     }
 
     /**
-     * Port of the tail-splitting rule in aria2-next 3.1.3 http/SegmentPlanner.cc
-     * (Copyright (C) 2026 aria2-next contributors, GPL-2.0-or-later).
-     * The free lane takes the tail with the longest predicted finish. Keep each byte
-     * owned by a single writer: the optional upstream endgame race is omitted here.
-     * Must be called under task.segments.
+     * AB Download Manager rule: halve the largest remaining splittable part.
+     * Include pending writes in the original lane and keep ownership disjoint.
      */
-    private fun splitTail(task: Task, least: Long = 64L * 1024): Segment? {
+    private fun splitTail(task: Task, least: Long = settings.bytes("min-split-size").coerceAtLeast(64L * 1024)): Segment? {
         if (!task.rangeSupported || task.total <= 0) return null
-        val now = System.nanoTime()
-        fun speed(s: Segment): Double {
-            val elapsed = (now - s.startedAt) / 1e9
-            return if (s.status == 2 && elapsed >= 1) (s.current - s.startedFrom) / elapsed else 0.0
-        }
-        val typical = task.segments.map(::speed).filter { it > 0 }.average().takeIf { it.isFinite() } ?: 0.0
-        val target = task.segments.filter {
-            it.status in 0..2 && it.to + 1 - it.current - it.pending >= least * 2
-        }.maxByOrNull {
-            (it.to + 1 - it.current - it.pending) / (speed(it).takeIf { rate -> rate > 0 } ?: typical.coerceAtLeast(1.0))
-        } ?: return null
+        fun remaining(s: Segment) = s.to + 1 - s.current - s.pending
+        val target = task.segments.filter { it.status in 0..2 && remaining(it) / 2 >= least }
+            .maxByOrNull(::remaining) ?: return null
         val start = target.current + target.pending
         val end = target.to + 1
-        val own = speed(target)
-        val share = if (own > 0 && typical > 0) own / (own + typical) else 0.5
-        var cut = (start + ((end - start) * share).toLong()).coerceIn(start + least, end - least)
+        val bytes = end - start
+        var cut = start + bytes / 2 + bytes % 2
         val aligned = cut - cut % 4096
         if (aligned >= start + least) cut = aligned
         target.to = cut - 1

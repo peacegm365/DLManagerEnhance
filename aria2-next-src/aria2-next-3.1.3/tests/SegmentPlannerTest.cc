@@ -34,7 +34,7 @@ TEST_CASE("nothing is assigned before the length is known")
   CHECK(planner.worker(1)->end == 10 * MiB);
 }
 
-TEST_CASE("an idle connection splits the slowest remaining range")
+TEST_CASE("an idle connection splits an unconsumed range evenly")
 {
   SegmentPlanner planner(MiB);
   planner.setLength(16 * MiB);
@@ -48,7 +48,7 @@ TEST_CASE("an idle connection splits the slowest remaining range")
   CHECK(range->first % 4096 == 0);
 }
 
-TEST_CASE("the split point follows measured speeds")
+TEST_CASE("the split point halves the remaining bytes regardless of speed")
 {
   SegmentPlanner planner(MiB);
   planner.setLength(64 * MiB);
@@ -60,11 +60,9 @@ TEST_CASE("the split point follows measured speeds")
   planner.updateSpeed(2, 1e6, 1);
   const auto range = planner.assign(3);
   REQUIRE(range);
-  // A new connection is expected to reach the typical speed (2e6), so the
-  // faster connection keeps 3/5 of its remainder.
   const auto kept = planner.worker(1)->end - planner.worker(1)->position;
   const auto given = range->second - range->first;
-  CHECK(kept * 2 == doctest::Approx(given * 3).epsilon(0.01));
+  CHECK(kept == doctest::Approx(given).epsilon(0.01));
 }
 
 TEST_CASE("slow connections split below min-split-size when it pays off")
@@ -230,29 +228,21 @@ TEST_CASE("uniformly slow connections are raced against a faster finished one")
   CHECK(range->second % MiB == 0);
 }
 
-TEST_CASE("an idle connection takes over the tail of a slow connection")
+TEST_CASE("an idle connection takes the tail of the largest remaining part")
 {
   SegmentPlanner planner(MiB);
-  planner.setLength(16 * MiB);
+  planner.setLength(20 * MiB);
   planner.place(1, 0, 8 * MiB);
-  planner.place(2, 8 * MiB, 16 * MiB);
-  planner.receive(1, 1);
+  planner.place(2, 8 * MiB, 20 * MiB);
+  planner.receive(1, MiB);
   planner.updateSpeed(1, 100e3, 2);
-  planner.receive(2, 1);
+  planner.receive(2, 2 * MiB);
   planner.updateSpeed(2, 4e6, 2);
-  planner.noteStartup(0.5);
   const auto range = planner.assign(3);
   REQUIRE(range);
-  // The slow connection would finish last: its tail is handed over, not the
-  // fast connection's, and not duplicated.
-  CHECK(range->second == 8 * MiB);
-  CHECK(planner.worker(2)->end == 16 * MiB);
-  // It keeps what it delivers while the new connection, expected at the
-  // typical speed, fetches the rest.
-  const auto kept = planner.worker(1)->end - planner.worker(1)->position;
-  const auto remaining = 8 * MiB - 1;
-  CHECK(kept ==
-        doctest::Approx(remaining * 100e3 / (100e3 + 2.05e6)).epsilon(0.02));
+  CHECK(*range == Range{15 * MiB, 20 * MiB});
+  CHECK(planner.worker(1)->end == 8 * MiB);
+  CHECK(planner.worker(2)->end == range->first);
 }
 
 TEST_CASE("a connection still ramping up is split evenly")
