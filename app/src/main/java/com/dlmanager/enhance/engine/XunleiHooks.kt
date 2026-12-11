@@ -327,27 +327,44 @@ object XunleiHooks {
             Trace.log("hooked getDownloadHeader")
         }.onFailure { Trace.log("hook getDownloadHeader failed", it) }
 
-        // Some responses do not return a path within the host's initial header polling window.
+        // Keep the provider title and output path in sync once an automatic name is resolved.
         runCatching {
             val thread = Class.forName(THREAD_CLS, false, cl)
             val report = thread.getDeclaredMethod("reportTaskAndProgress", stateCls, taskInfoCls)
             val destination = thread.getDeclaredField("mDownloadDestFile").apply { isAccessible = true }
-            val update = Class.forName(DOWNLOAD_THREAD_CLS, false, cl)
-                .getDeclaredMethod("updateDatabaseFromHeaders", stateCls)
+            val base = Class.forName(DOWNLOAD_THREAD_CLS, false, cl)
+            val context = base.getDeclaredField("mContext").apply { isAccessible = true }
+            val info = base.getDeclaredField("mInfo").apply { isAccessible = true }
+            val rowUri = info.type.getMethod("getAllDownloadsUri")
+            val infoTitle = info.type.getField("mTitle")
+            val stateTitle = stateCls.getField("mTitle")
             val path = stateCls.getField("mFilename")
             api.hook(report).intercept { chain ->
                 val self = chain.getThisObject()
                 val state = chain.getArg(0)
-                val tid = xlCurrentTid.get() ?: -1L
-                if (state != null) runCatching {
-                    if (Bridge.applyResolvedPath(tid, state)) {
-                        destination.set(self, File(path.get(state) as String))
-                        update.invoke(self, state)
+                val resolved = Bridge.resolvedAutomaticPath(xlCurrentTid.get() ?: -1L)
+                if (state != null && resolved != null) runCatching {
+                    val file = File(resolved)
+                    if (path.get(state) != resolved || stateTitle.get(state) != file.name) {
+                        val hostInfo = info.get(self)
+                        val ctx = context.get(self) as android.content.Context
+                        val uri = rowUri.invoke(hostInfo) as android.net.Uri
+                        val values = android.content.ContentValues().apply {
+                            put("_data", resolved)
+                            put("title", file.name)
+                            if (Names.isApkFile(file.name)) put("mimetype", Names.APK_MIME)
+                        }
+                        if (ctx.contentResolver.update(uri, values, null, null) > 0) {
+                            path.set(state, resolved)
+                            stateTitle.set(state, file.name)
+                            infoTitle.set(hostInfo, file.name)
+                            destination.set(self, file)
+                        }
                     }
-                }.onFailure { Trace.log("update resolved download path failed", it) }
+                }.onFailure { Trace.log("update resolved download name failed", it) }
                 chain.proceed()
             }
-        }.onFailure { Trace.log("resolved download path hook failed", it) }
+        }.onFailure { Trace.log("resolved download name hook failed", it) }
 
         // 8) startTask(State)：记录宿主任务 id 与发起方
         runCatching {

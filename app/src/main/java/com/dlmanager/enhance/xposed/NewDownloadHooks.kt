@@ -9,6 +9,7 @@ import android.widget.EditText
 import androidx.core.widget.doAfterTextChanged
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.dlmanager.enhance.engine.Names
 import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
@@ -91,7 +92,8 @@ object NewDownloadHooks {
             if (!url.startsWith("sftp://", true) || !com.dlmanager.enhance.engine.Settings.load().enabled) {
                 return@intercept chain.proceed()
             }
-            onConfirm(act, cl, url, fileNameFromUrl(url))
+            val name = fileNameFromUrl(url)
+            onConfirm(act, cl, url, name, name)
             null
         }
         Trace.log("new download activity hook installed (NewDownloadTaskActivity.onCreate)")
@@ -225,9 +227,11 @@ private fun showConfirmDialog(act: Activity, cl: ClassLoader, url: String) {
         }
         nameEdit.doAfterTextChanged { if (!updatingName) userEditedName = true }
         var queryId = 0
+        var resolvedTitle: Pair<String, String>? = null
         fun resolveMetadata() {
             val target = downloadUrl()
             val id = ++queryId
+            resolvedTitle = null
             if (!userEditedName) showName(fileNameFromUrl(target))
             if (!target.startsWith("http://", true) && !target.startsWith("https://", true)) {
                 sizeView.text = "大小: 未知"
@@ -238,7 +242,10 @@ private fun showConfirmDialog(act: Activity, cl: ClassLoader, url: String) {
                 act.runOnUiThread {
                     if (dialog.isShowing && id == queryId && target == downloadUrl()) {
                         sizeView.text = if (size > 0) "大小: ${formatFileSize(size)}" else "大小: 未知"
-                        if (!userEditedName && serverName != null) showName(serverName)
+                        if (!userEditedName && serverName != null) {
+                            resolvedTitle = target to serverName
+                            showName(serverName)
+                        }
                     }
                 }
             }
@@ -249,11 +256,12 @@ private fun showConfirmDialog(act: Activity, cl: ClassLoader, url: String) {
             button.setOnClickListener {
                 val target = downloadUrl()
                 val typed = nameEdit.text.toString().trim().takeIf { userEditedName && it.isNotEmpty() }
-                val name = typed?.let { com.dlmanager.enhance.engine.Names.sanitize(it, fileNameFromUrl(target)) }
+                val fixedName = typed?.let { com.dlmanager.enhance.engine.Names.sanitize(it, fileNameFromUrl(target)) }
                     ?: if (target.startsWith("http://", true) || target.startsWith("https://", true)) null
                     else fileNameFromUrl(target)
+                val title = fixedName ?: resolvedTitle?.takeIf { it.first == target }?.second ?: fileNameFromUrl(target)
                 dialog.dismiss()
-                onConfirm(act, cl, target, name)
+                onConfirm(act, cl, target, title, fixedName)
             }
             val resolve = Runnable { if (dialog.isShowing) resolveMetadata() }
             urlInput.doAfterTextChanged {
@@ -381,10 +389,10 @@ private fun showConfirmDialog(act: Activity, cl: ClassLoader, url: String) {
      *
      * **不再兜底调 n(url)**：n() 的查重链会误判「已存在」弹原生窗口又消失，属于已知坏路径。
      */
-    private fun onConfirm(act: Activity, cl: ClassLoader, url: String, name: String?) {
+    private fun onConfirm(act: Activity, cl: ClassLoader, url: String, title: String, fixedName: String?) {
         runCatching {
-            directEnqueue(act, cl, url, name)
-            Trace.log("direct enqueue ok url=$url name=$name")
+            directEnqueue(act, cl, url, title, fixedName)
+            Trace.log("direct enqueue ok url=$url title=$title fixedName=$fixedName")
             act.finish()
         }.onFailure {
             // 打印完整异常链（InvocationTargetException 的 cause 才是真因）
@@ -400,7 +408,7 @@ private fun showConfirmDialog(act: Activity, cl: ClassLoader, url: String) {
         }
     }
     /** 直接入队（照搬 A0/a$a.run() 原生序列，纯反射调用 Provider SDK） */
-    private fun directEnqueue(ctx: Context, cl: ClassLoader, url: String, name: String?) {
+    private fun directEnqueue(ctx: Context, cl: ClassLoader, url: String, title: String, fixedName: String?) {
         val uriCls = Class.forName("android.net.Uri", false, cl)
         val uri = uriCls.getMethod("parse", String::class.java).invoke(null, url)
         val reqCls = Class.forName("com.xiaomi.android.app.downloadmanager.MiuiDownloadManager\$Request", false, cl)
@@ -412,12 +420,14 @@ private fun showConfirmDialog(act: Activity, cl: ClassLoader, url: String) {
         reqCls.getMethod("setNotificationVisibility", Int::class.javaPrimitiveType).invoke(req, 1)
         // setExtra("download_from=1") —— 对齐 A0/h.b(1, callingPkg) 的 download_from=1 段
         reqCls.getMethod("setExtra", String::class.java).invoke(req, "download_from=1")
-        // Only a user-supplied HTTP name becomes a fixed destination.
-        // Otherwise the download response, not this dialog's HEAD request, names the file.
-        if (name != null) {
-            reqCls.getMethod("setTitle", CharSequence::class.java).invoke(req, name)
+        // A display title is needed immediately, even when the response will name the file.
+        reqCls.getMethod("setTitle", CharSequence::class.java).invoke(req, title)
+        if (fixedName != null) {
+            if (Names.isApkFile(fixedName)) {
+                reqCls.getMethod("setMimeType", String::class.java).invoke(req, Names.APK_MIME)
+            }
             reqCls.getMethod("setDestinationInExternalPublicDir", String::class.java, String::class.java)
-                .invoke(req, android.os.Environment.DIRECTORY_DOWNLOADS, name)
+                .invoke(req, android.os.Environment.DIRECTORY_DOWNLOADS, fixedName)
         }
         // MiuiDownloadManager 构造(Context)
         val dmCls = Class.forName("com.xiaomi.android.app.downloadmanager.MiuiDownloadManager", false, cl)

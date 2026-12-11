@@ -5,6 +5,10 @@ import java.io.File
 
 /** 文件名解析与校验（不依赖外部库，等价于原 AB 引擎用到的工具）。 */
 object Names {
+    const val APK_MIME = "application/vnd.android.package-archive"
+
+    fun isApkFile(name: String?): Boolean = name?.endsWith(".apk", ignoreCase = true) == true
+
     private val generated = Regex("(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:_\\d+)?$")
     private val illegal = charArrayOf('/', '\\', ':', '*', '?', '"', '<', '>', '|')
     private const val MAX = 200

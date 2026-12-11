@@ -22,12 +22,12 @@ internal object NativeTasks {
         if (global.length() != 0) Aria2Native.call("aria2.changeGlobalOption", args(global))
         for (key in listOf("split", "min-split-size", "max-connection-per-server", "connect-timeout", "timeout",
             "max-tries", "retry-wait", "continue", "file-allocation", "allow-overwrite", "auto-file-renaming",
-            "max-download-limit", "max-upload-limit", "all-proxy", "no-proxy", "user-agent", "referer", "http-no-cache", "seed-time", "seed-ratio")) {
+            "max-download-limit", "max-upload-limit", "all-proxy", "no-proxy", "user-agent", "referer", "http-no-cache", "seed-time", "seed-ratio", "detach-share-only")) {
             settings.get(key).takeIf(String::isNotBlank)?.let { options.put(key, it) }
         }
         if (entry.kind != Kind.URI) {
             for (key in listOf("enable-dht", "enable-peer-exchange", "bt-enable-lpd", "bt-max-peers",
-                "bt-tracker", "bt-exclude-tracker", "bt-encryption", "bt-transport", "force-sequential")) {
+                "bt-tracker", "bt-exclude-tracker", "bt-encryption", "bt-transport", "force-sequential", "bt-first-last-piece-first")) {
                 settings.get(key).takeIf(String::isNotBlank)?.let { options.put(key, it) }
             }
         } else if (entry.url.startsWith("http://", true) || entry.url.startsWith("https://", true)) {
@@ -37,7 +37,7 @@ internal object NativeTasks {
         }
         if (entry.url.startsWith("ed2k://", true)) {
             options.put("seed-time", options.optString("seed-time", "0"))
-            for (key in listOf("ed2k-server", "ed2k-node-list")) {
+            for (key in listOf("ed2k-server", Ed2kBootstrap.SERVERS, Ed2kBootstrap.NODES)) {
                 settings.get(key).takeIf(String::isNotBlank)?.let { options.put(key, it) }
             }
         }
@@ -72,6 +72,10 @@ internal object NativeTasks {
 
     fun status(gid: String, pieces: Boolean = false): JSONObject =
         Aria2Native.call("aria2.tellStatus", args(gid, statusKeys(pieces))) as JSONObject
+
+    fun perServerLimit(gid: String): Int? =
+        (Aria2Native.call("aria2.getOption", args(gid)) as? JSONObject)
+            ?.optInt("max-connection-per-server")?.takeIf { it > 0 }
 
     fun children(status: JSONObject): List<String> {
         val ids = status.optJSONArray("followedBy") ?: return emptyList()
@@ -127,10 +131,17 @@ internal object NativeTasks {
         }
     }
 
-    fun resume(gid: String) {
+    fun resume(gid: String, entry: Bridge.TaskEntry) {
         val parent = status(gid)
         for (id in children(parent).ifEmpty { listOf(gid) }) {
-            when (status(id).optString("status")) {
+            val state = if (id == gid) parent.optString("status") else status(id).optString("status")
+            if (entry.kind == Kind.URI && (state == "paused" || state == "error")) {
+                val settings = Settings.load()
+                val limits = JSONObject().put("split", settings.get("split"))
+                    .put("max-connection-per-server", settings.get("max-connection-per-server"))
+                Aria2Native.call("aria2.changeOption", args(id, limits))
+            }
+            when (state) {
                 "paused" -> action("unpause", id)
                 "error" -> Aria2Native.call("dlmen.retryDownload", args(id))
             }

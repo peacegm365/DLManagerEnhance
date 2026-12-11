@@ -64,7 +64,7 @@ object Options {
         sw("auto-save-session", "自动保存会话", "重启后恢复未完成的下载", true, Group.BASIC),
 
         // ---------------- 连接 ----------------
-        num("split", "分段数", "单个任务拆成几段并发下载", 8, 1, 64, "段", Group.CONNECTION),
+        num("split", "分段数", "未单独设置时跟随每服务器连接数；手动设置后取两者较小值", 8, 1, 64, "段", Group.CONNECTION),
         size(
             "min-split-size", "最小分段大小",
             "文件小于该值的整数倍时不继续拆段", 512, 1048576, Group.CONNECTION,
@@ -80,8 +80,9 @@ object Options {
             "如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080，留空直连",
             "", Group.NETWORK,
         ),
-        text("ed2k-server", "eD2k 服务器", "逗号分隔的主机:端口，供 eD2k 下载查找来源", "", Group.NETWORK),
-        text("ed2k-node-list", "Kad 节点文件", "可读的 nodes.dat 绝对路径，用于首次加入 Kad", "", Group.NETWORK),
+        text("ed2k-server", "eD2k 服务器", "逗号分隔的主机:端口，也可从 URL 导入 server.met 或文本列表", "", Group.NETWORK),
+        text(Ed2kBootstrap.SERVERS, "eD2k 服务器列表", "可输入 server.met 或文本列表的绝对路径，或从 URL 导入", "", Group.NETWORK),
+        text(Ed2kBootstrap.NODES, "Kad 节点文件", "可输入 nodes.dat 的绝对路径，或从 URL 导入", "", Group.NETWORK),
         text("no-proxy", "不使用代理的域名", "逗号分隔，后缀匹配", "", Group.NETWORK),
         text("user-agent", "User-Agent", "留空使用内置默认 UA", "", Group.NETWORK),
         text("referer", "Referer", "留空不发送", "", Group.NETWORK),
@@ -112,6 +113,8 @@ object Options {
         text("bt-encryption", "BT 连接加密", "preferred / required / disabled", "preferred", Group.BITTORRENT),
         text("bt-transport", "BT 传输协议", "tcp / utp / both", "both", Group.BITTORRENT),
         num("seed-time", "做种时长", "0 为下载完即停止做种", 0, 0, Int.MAX_VALUE, "分钟", Group.BITTORRENT),
+        sw("bt-first-last-piece-first", "优先下载首尾块", "优先取得文件首尾数据，便于媒体预览", true, Group.BITTORRENT),
+        sw("detach-share-only", "做种不占下载名额", "BT/eD2k 下载完成后做种不占用最大并发任务数", true, Group.BITTORRENT),
         sw("force-sequential", "顺序下载种子", "优先下载靠前的数据块", false, Group.BITTORRENT),
 
         text("media-format", "视频输出格式", "mp4 / mkv", "mp4", Group.MEDIA),

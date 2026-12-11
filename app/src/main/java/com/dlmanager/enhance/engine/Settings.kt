@@ -29,6 +29,7 @@ object Settings {
     private const val OP_UPDATE = "update"
     private const val OP_PARTS = "parts"
     private const val OP_STATS = "stats"
+    private const val OP_STORE_BOOTSTRAP = "store_ed2k_bootstrap"
     private val URI = Uri.parse("content://downloads")
     private val lock = Any()
 
@@ -37,7 +38,8 @@ object Settings {
 
     /** 内存快照：选项名 → 原始字符串值 */
     class Values(private val map: MutableMap<String, String> = LinkedHashMap()) {
-        operator fun get(name: String): String = map[name] ?: Options.get(name)?.default ?: ""
+        operator fun get(name: String): String = map[name]
+            ?: if (name == "split") int("max-connection-per-server").toString() else Options.get(name)?.default.orEmpty()
         operator fun set(name: String, value: String) {
             map[name] = value
         }
@@ -137,8 +139,14 @@ object Settings {
                 }
                 OP_STATS -> {
                     val id = (chain.getArg(2) as? Bundle)?.getLong("host_id", -1L) ?: -1L
-                    Bridge.nativeStatus(id)?.let { TaskStats.snapshot(it, nativeConnectionCount(context)) }
+                    Bridge.nativeStatus(id)?.let { TaskStats.snapshot(it, Bridge.nativePerServerLimit(id)) }
                         ?: TaskStats.snapshot(Engine.mappedTask(id) ?: -1L)
+                }
+                OP_STORE_BOOTSTRAP -> {
+                    val extras = requireNotNull(chain.getArg(2) as? Bundle)
+                    val key = requireNotNull(extras.getString("key"))
+                    val bytes = requireNotNull(extras.getByteArray("data"))
+                    Bundle().apply { putString("path", Ed2kBootstrap.store(context, key, bytes)) }
                 }
                 OP_READ -> synchronized(lock) {
                     mergeMirror(context)
@@ -163,6 +171,26 @@ object Settings {
                 runCatching { mirrorToHostPrefs(context, result) }
             }
             result
+        }
+    }
+
+    internal fun fetchEd2kBootstrap(context: Context, key: String, url: String): String {
+        val data = Ed2kBootstrap.fetch(url)
+        Ed2kBootstrap.validate(key, data)
+        val result = try {
+            context.contentResolver.call(URI, METHOD, OP_STORE_BOOTSTRAP, Bundle().apply {
+                putString("key", key)
+                putByteArray("data", data)
+            })
+        } catch (error: Exception) {
+            if (error.message?.contains("Unknown engine settings operation") == true) {
+                throw IllegalArgumentException("列表已下载，但下载服务仍在运行旧版模块，请结束下载服务进程后重新打开再试")
+            }
+            throw IllegalArgumentException("列表已下载，但写入下载服务失败，请结束下载服务进程后重新打开再试", error)
+        }
+        // LSPosed protective hooks may fall back to the host and return null on an old bridge.
+        return requireNotNull(result?.getString("path")) {
+            "列表已下载，但下载服务未返回保存路径，请结束下载服务进程后重新打开再试"
         }
     }
 

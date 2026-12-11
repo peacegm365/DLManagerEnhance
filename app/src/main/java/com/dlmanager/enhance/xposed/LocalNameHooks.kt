@@ -1,6 +1,8 @@
 package com.dlmanager.enhance.xposed
 
 import android.database.Cursor
+import android.widget.ImageView
+import com.dlmanager.enhance.engine.Names
 import io.github.libxposed.api.XposedInterface
 
 /**
@@ -24,7 +26,35 @@ object LocalNameHooks {
             .onFailure { Trace.log("local name hook FAIL: $it") }
         runCatching { hookDisplayName(api, cl) }
             .onFailure { Trace.log("display name hook FAIL: $it") }
+        runCatching { hookApkFallbackIcon(api, cl) }
+            .onFailure { Trace.log("APK fallback icon hook FAIL", it) }
         Trace.log("LocalNameHooks installed")
+    }
+
+    private fun hookApkFallbackIcon(api: XposedInterface, cl: ClassLoader) {
+        val model = HostResolvers.taskModel(cl) ?: return
+        val path = HostResolvers.modelField(model, "i", String::class.java) ?: return
+        val title = HostResolvers.modelField(model, "c", String::class.java) ?: return
+        val adapter = Class.forName("${ModuleRuntime.UI_PKG}.adapter.b", false, cl)
+        val fallback = adapter.declaredMethods.singleOrNull {
+            it.returnType == Void.TYPE && it.parameterTypes.contentEquals(
+                arrayOf(android.content.Context::class.java, ImageView::class.java, model),
+            )
+        } ?: return
+        api.hook(fallback).intercept { chain ->
+            val task = chain.getArg(2)
+            val image = chain.getArg(1) as? ImageView
+            if (image != null && task != null &&
+                (Names.isApkFile(path.get(task) as? String) || Names.isApkFile(title.get(task) as? String))) {
+                val context = image.context
+                val icon = context.resources.getIdentifier("file_icon_apk", "drawable", context.packageName)
+                if (icon != 0) {
+                    image.setImageResource(icon)
+                    return@intercept null
+                }
+            }
+            chain.proceed()
+        }
     }
 
     private fun hookLocalFileNameRead(api: XposedInterface, cl: ClassLoader) {
@@ -35,12 +65,12 @@ object LocalNameHooks {
         }
         for (m in targets) {
             api.hook(m).intercept { chain ->
-                val cursor = chain.getArg(0) as? Cursor ?: chain.getArg(1) as? Cursor
-                val orig = runCatching { chain.proceed() }.getOrNull() as? String
-                if (!orig.isNullOrEmpty()) return@intercept orig
-                val fallback = cursor?.let { hintFileName(it) }
-                Trace.log("local name fallback hint=$fallback (${m.declaringClass.simpleName}.${m.name})")
-                fallback ?: orig
+                val cursor = (chain.getArg(0) as? Cursor)
+                    ?: if (m.parameterCount > 1) chain.getArg(1) as? Cursor else null
+                val orig = chain.proceed() as? String
+                val id = cursor?.let { c -> c.getColumnIndex("_id").takeIf { it >= 0 }?.let(c::getLong) }
+                if (!orig.isNullOrEmpty() && !isTaskIdName(orig, id)) return@intercept orig
+                cursor?.let { hintFileName(it) } ?: orig
             }
             Trace.log("local name hook installed (${m.declaringClass.name}.${m.name})")
         }
@@ -75,14 +105,15 @@ object LocalNameHooks {
 
             val after = title.get(obj) as? String
             val source = url.get(obj) as? String
-            if (!after.isNullOrBlank() && com.dlmanager.enhance.engine.Names.isGenerated(after) && source != null) {
-                com.dlmanager.enhance.engine.Names.fromUrl(source)?.let { title.set(obj, it) }
+            val fallback = when {
+                after.isNullOrBlank() || isTaskIdName(after, taskId) ->
+                    before?.takeIf { Names.isValid(it) && !isTaskIdName(it, taskId) }
+                        ?: local?.substringAfterLast('/')?.takeIf { Names.isValid(it) && !isTaskIdName(it, taskId) }
+                        ?: source?.let(Names::fromUrl)
+                Names.isGenerated(after) -> source?.let(Names::fromUrl)
+                else -> null
             }
-            if (after.isNullOrBlank()) {
-                val fallback = local?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
-                    ?: before?.takeIf { it.isNotBlank() }
-                if (fallback != null) title.set(obj, fallback)
-            }
+            if (fallback != null) title.set(obj, fallback)
             result
         }
         Trace.log("display name hook installed (${cls.name}.${method.name})")
@@ -103,6 +134,10 @@ object LocalNameHooks {
             if (idx >= 0 && c.moveToFirst()) c.getString(idx)?.takeIf { it.isNotBlank() } else null
         }
     }.onFailure { Trace.log("bt name query FAIL id=$downloadId", it) }.getOrNull()
+
+    // Some host queries expose content://downloads/.../<id> as local_uri, not a file path.
+    private fun isTaskIdName(value: String, id: Long?): Boolean =
+        id != null && id >= 0 && value.substringAfterLast('/') == id.toString()
 
     /** 从 cursor 的 hint 列取文件名（含 "/" 取最后一段，否则原值） */
     private fun hintFileName(cursor: Cursor): String? = runCatching {

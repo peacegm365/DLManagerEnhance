@@ -9,10 +9,10 @@ import android.os.Bundle
  * UI 侧按缺省值渲染为「—」，绝不编造。
  */
 object TaskStats {
-    internal fun snapshot(status: org.json.JSONObject, configured: Int): Bundle = Bundle().apply {
+    internal fun snapshot(status: org.json.JSONObject, perServerLimit: Int?): Bundle = Bundle().apply {
         putBoolean("found", true)
         putInt("connections", status.optInt("connections"))
-        putInt("configured", configured)
+        if (perServerLimit != null) putInt("per_server_limit", perServerLimit)
         putLong("total", status.optLong("totalLength", -1))
         putLong("downloaded", status.optLong("completedLength"))
         putLong("speed", status.optLong("downloadSpeed"))
@@ -79,34 +79,39 @@ object TaskStats {
         val piece = status.optLong("pieceLength")
         val count = status.optLong("numPieces")
         val bits = status.optString("bitfield")
-        if (length <= 0 || piece <= 0 || count <= 0 || bits.isEmpty()) return@apply
-        // Group the engine's verified pieces for the existing details widget.
-        val groups = minOf(count, 128).toInt()
-        val starts = LongArray(groups)
-        val ends = LongArray(groups)
-        val currents = LongArray(groups)
-        val statuses = IntArray(groups)
-        for (i in 0 until groups) {
-            val first = count * i / groups
-            val last = count * (i + 1) / groups
-            val from = first * piece
-            val until = minOf(last * piece, length)
-            starts[i] = from
-            ends[i] = until - 1
-            var bytes = 0L
-            for (n in first until minOf(last, bits.length.toLong() * 4)) {
-                val nibble = bits[(n / 4).toInt()].digitToIntOrNull(16) ?: continue
-                if (nibble and (8 shr (n % 4).toInt()) != 0) bytes += minOf(piece, length - n * piece)
+        if (piece <= 0 || count <= 0 || bits.isEmpty()) return@apply
+        // Preserve contiguous verified pieces. Filling each bucket independently invents gaps.
+        val starts = ArrayList<Long>()
+        val ends = ArrayList<Long>()
+        val states = ArrayList<Int>()
+        val pieces = minOf(count, bits.length.toLong() * 4, (length - 1) / piece + 1)
+        for (n in 0 until pieces) {
+            val nibble = bits[(n / 4).toInt()].digitToIntOrNull(16) ?: 0
+            val state = if (nibble and (8 shr (n % 4).toInt()) != 0) 3 else 0
+            val from = n * piece
+            val end = from + minOf(piece, length - from) - 1
+            if (states.lastOrNull() == state) ends[ends.lastIndex] = end
+            else {
+                starts += from
+                ends += end
+                states += state
             }
-            currents[i] = from + bytes
-            statuses[i] = if (currents[i] == until) 3 else 0
+        }
+        val covered = (ends.lastOrNull() ?: -1L) + 1
+        if (covered < length) {
+            if (states.lastOrNull() == 0) ends[ends.lastIndex] = length - 1
+            else {
+                starts += covered
+                ends += length - 1
+                states += 0
+            }
         }
         putBoolean("found", true)
         putBoolean("completed", status.optString("status") == "complete")
-        putLongArray("starts", starts)
-        putLongArray("ends", ends)
-        putLongArray("currents", currents)
-        putIntArray("statuses", statuses)
+        putLongArray("starts", starts.toLongArray())
+        putLongArray("ends", ends.toLongArray())
+        putLongArray("currents", LongArray(starts.size) { if (states[it] == 3) ends[it] + 1 else starts[it] })
+        putIntArray("statuses", states.toIntArray())
         putInt("active", status.optInt("connections"))
         putInt("configured", configured)
     }

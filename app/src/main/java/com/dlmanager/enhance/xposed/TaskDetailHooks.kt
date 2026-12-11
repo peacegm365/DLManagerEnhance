@@ -1,5 +1,6 @@
 package com.dlmanager.enhance.xposed
 
+import com.dlmanager.enhance.engine.Names
 import io.github.libxposed.api.XposedInterface
 
 /**
@@ -9,7 +10,7 @@ import io.github.libxposed.api.XposedInterface
  * - 详情页绑定任务模型的方法（126.07=`DownloadTaskDetailActivity.C(K0.b)` /
  *   126.03.24=`F(J0.a)`）：后置注入「分段进度」面板；
  * - 文件打开入口（126.07=`T0.r.u(Context,K0.b)` / 126.03.24=`S0.r.z(Context,J0.a)`）：
- *   仅跳过宿主对 APK 的「打开已安装应用」分支，让调用方继续原生文件打开流程。
+ *   APK 仅在已安装版本不低于下载版本时启动应用，否则继续原生文件打开流程。
  */
 object TaskDetailHooks {
     private const val CLS_TASK_DETAIL =
@@ -83,25 +84,41 @@ object TaskDetailHooks {
         }
     }
 
-    /** 仅跳过宿主对 APK 的“打开已安装应用”分支，让调用方继续原生文件打开流程。 */
+    internal fun canOpenInstalledApk(installed: Long, downloaded: Long): Boolean = installed >= downloaded
+
+    @Suppress("DEPRECATION")
+    private fun apkVersion(info: android.content.pm.PackageInfo): Long =
+        if (android.os.Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
+
+    /** APK launch is allowed only after checking the archive and installed versions. */
     private fun hookApkOpen(api: XposedInterface, cl: ClassLoader) {
         val modelCls = HostResolvers.taskModel(cl) ?: return
         val method = HostResolvers.apkOpenMethod(cl, modelCls) ?: run {
             Trace.log("APK open: method not resolved")
             return
         }
-        val pathField = HostResolvers.modelField(modelCls, "i", String::class.java)
-        val mimeField = HostResolvers.modelField(modelCls, "g", String::class.java)
+        val pathField = HostResolvers.modelField(modelCls, "i", String::class.java) ?: return
+        val titleField = HostResolvers.modelField(modelCls, "c", String::class.java) ?: return
+        val mimeField = HostResolvers.modelField(modelCls, "g", String::class.java) ?: return
         api.hook(method).intercept { chain ->
-            val task = chain.getArg(1)
-            val isApk = runCatching {
-                val path = pathField?.get(task) as? String
-                val mime = mimeField?.get(task) as? String
-                path?.endsWith(".apk", ignoreCase = true) == true ||
-                    mime.equals("application/vnd.android.package-archive", ignoreCase = true)
+            val task = chain.getArg(1) ?: return@intercept chain.proceed()
+            val path = pathField.get(task) as? String
+            val isApk = Names.isApkFile(path) || Names.isApkFile(titleField.get(task) as? String) ||
+                (mimeField.get(task) as? String).equals(Names.APK_MIME, ignoreCase = true)
+            if (!isApk) return@intercept chain.proceed()
+
+            val context = chain.getArg(0) as? android.content.Context ?: return@intercept false
+            if (path.isNullOrBlank()) return@intercept false
+            runCatching {
+                val pm = context.packageManager
+                val archive = pm.getPackageArchiveInfo(path, 0) ?: return@runCatching false
+                val installed = pm.getPackageInfo(archive.packageName, 0)
+                if (!canOpenInstalledApk(apkVersion(installed), apkVersion(archive))) return@runCatching false
+                val launch = pm.getLaunchIntentForPackage(archive.packageName) ?: return@runCatching false
+                context.startActivity(launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                true
             }.getOrDefault(false)
-            if (isApk) false else chain.proceed()
         }
-        Trace.log("APK file open hook installed (${method.declaringClass.name}.${method.name})")
+        Trace.log("APK version-aware open hook installed (${method.declaringClass.name}.${method.name})")
     }
 }

@@ -3,6 +3,8 @@ package com.dlmanager.enhance.xposed
 import android.app.Activity
 import android.app.Application
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.res.Resources
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
@@ -89,7 +91,7 @@ internal object ChoiceRow {
             selected = index
         }
 
-        fun select(index: Int, view: View, cl: ClassLoader) {
+        fun select(index: Int, view: View, dialogContext: Context) {
             if (previewCustom || index == selected) return
             if (index == customIndex && custom.isBlank()) {
                 // Let the Miuix indicator move before showing the dialog, without saving the selection.
@@ -98,9 +100,9 @@ internal object ChoiceRow {
                     if (!view.isAttachedToWindow) {
                         previewCustom = false
                     } else {
-                        runCatching { editCustom(view.context, this.cl, activate = true) }.onFailure {
+                        runCatching { editCustom(dialogContext, activate = true) }.onFailure {
                             previewCustom = false
-                            showSaveFailure(view.context, option.name, it)
+                            showSaveFailure(dialogContext, option.name, it)
                         }
                     }
                 }, CUSTOM_PREVIEW_MS)
@@ -187,6 +189,15 @@ internal object ChoiceRow {
     }
 
     private class Holder(context: Context, model: Model, recomposer: Recomposer) {
+        // Compose's accessibility delegate reads its generated IDs through View.resources.
+        // Give only the Compose subtree module resources; keep the host's window/theme for dialogs.
+        private val composeContext = object : ContextWrapper(context) {
+            private val moduleResources = context.packageManager
+                .getResourcesForApplication(ModuleRuntime.api.moduleApplicationInfo)
+
+            override fun getResources(): Resources = moduleResources
+        }
+
         private class ChoiceOwner : SavedStateRegistryOwner {
             val registry = LifecycleRegistry(this)
             override val lifecycle: Lifecycle get() = registry
@@ -202,7 +213,7 @@ internal object ChoiceRow {
         private val owner = ChoiceOwner()
         var model by mutableStateOf(model)
 
-        val compose = ComposeView(context).apply {
+        val compose = ComposeView(composeContext).apply {
             setViewTreeLifecycleOwner(owner)
             setViewTreeSavedStateRegistryOwner(owner)
             // RecyclerView 回收或换绑不销毁组合，设置页退出时统一释放。
@@ -211,7 +222,7 @@ internal object ChoiceRow {
             setContent {
                 val dark = isSystemInDarkTheme()
                 MiuixTheme(colors = if (dark) darkColorScheme() else lightColorScheme()) {
-                    SegmentedRowContent(this@Holder.model, this@apply)
+                    SegmentedRowContent(this@Holder.model, this@apply, context)
                 }
             }
         }
@@ -278,7 +289,7 @@ internal object ChoiceRow {
     }
 
     @Composable
-    private fun SegmentedRowContent(model: Model, view: ComposeView) {
+    private fun SegmentedRowContent(model: Model, view: ComposeView, dialogContext: Context) {
         val dark = isSystemInDarkTheme()
         Box {
             GlassSegmentedTabRow(
@@ -291,8 +302,8 @@ internal object ChoiceRow {
                 indicatorColor = if (dark) Color(0xFF474747) else Color(0xFFD9D9D9),
                 stroke = GlassSegmentedTabRowDefaults.stroke().copy(width = 0.dp),
                 onSelect = { index ->
-                    runCatching { model.select(index, view, model.cl) }.onFailure {
-                        showSaveFailure(view.context, model.option.name, it)
+                    runCatching { model.select(index, view, dialogContext) }.onFailure {
+                        showSaveFailure(dialogContext, model.option.name, it)
                     }
                 }, modifier = Modifier.fillMaxWidth(),
             )
@@ -312,8 +323,8 @@ internal object ChoiceRow {
                         IconButton(
                             modifier = Modifier.offset(x = -labelHalfWidth - 12.dp).size(32.dp),
                             onClick = {
-                                runCatching { model.editCustom(view.context) }.onFailure {
-                                    showSaveFailure(view.context, model.option.name, it)
+                                runCatching { model.editCustom(dialogContext) }.onFailure {
+                                    showSaveFailure(dialogContext, model.option.name, it)
                                 }
                             },
                         ) {

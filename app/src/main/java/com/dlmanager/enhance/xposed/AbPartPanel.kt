@@ -156,21 +156,12 @@ class AbPartPanel(context: Context) : LinearLayout(context) {
             activity?.findViewById<TextView>(titleId)?.text = displayName
         }
         val completed = parts.getBoolean("completed")
-        label.text = "线程：${parts.getInt("active")} 活跃 / ${parts.getInt("configured")} 设置 · ${starts.size} 分段"
+        val active = stats?.getInt("connections", -1)?.takeIf { it >= 0 } ?: parts.getInt("active")
+        val perServer = stats?.getInt("per_server_limit", -1)?.takeIf { it > 0 }
+        label.text = if (perServer != null) "连接：$active 活跃 · 每服务器最多 $perServer"
+            else "连接：$active 活跃"
         partsDrawable.setData(starts, ends, currents, statuses, completed)
         (bar as? ProgressBar)?.invalidate()
-        renderStats(stats, completed)
-    }
-
-    /** 上方线程行的数值改用引擎真实连接数（aria2 tellStatus.connections） */
-
-    private fun renderStats(stats: Bundle?, completed: Boolean) {
-        // 宿主详情页已有大小/速度/状态；线程行的数值改用引擎真实连接数，其余不重复显示
-        val active = stats?.getInt("connections", -1) ?: -1
-        val configured = stats?.getInt("configured", -1) ?: -1
-        if (active >= 0 && configured >= 0) {
-            label.text = "线程：$active 活跃 / $configured 设置"
-        }
     }
 
     /** 一行两个 key/value；value 用主色，key 用灰色（当前未使用，保留结构以便后续扩展） */
@@ -234,6 +225,15 @@ class AbPartPanel(context: Context) : LinearLayout(context) {
             } else if (total > 0) {
                 var consumed = 0.0
                 val span = b.width().toDouble()
+                var runLeft = 0f
+                var runRight = 0f
+                var runColor = 0
+                fun flush() {
+                    if (runRight > runLeft) {
+                        paint.color = runColor
+                        canvas.drawRect(runLeft, b.top.toFloat(), runRight, b.bottom.toFloat(), paint)
+                    }
+                }
                 for (i in starts.indices) {
                     val left = b.left + (span * consumed / total).toFloat()
                     consumed += lengths[i]
@@ -242,16 +242,25 @@ class AbPartPanel(context: Context) : LinearLayout(context) {
                     val fraction = if (completed || states[i] == STATUS_DONE) 1f
                                    else if (len > 0) ((currents[i] - starts[i]).toFloat() / len).coerceIn(0f, 1f)
                                    else 0f
-                    paint.color = when (states[i]) {
+                    val color = when (states[i]) {
                         STATUS_CONNECTING -> COLOR_CONNECTING
-                        STATUS_RUNNING, 0 -> COLOR_RUNNING
+                        STATUS_RUNNING -> COLOR_RUNNING
                         STATUS_DONE -> COLOR_DONE
                         STATUS_FAILED -> COLOR_FAILED
-                        else -> COLOR_RUNNING
+                        else -> COLOR_DONE
                     }
                     val filled = left + (right - left) * fraction
-                    if (filled > left + 0.5f) canvas.drawRect(left, b.top.toFloat(), filled, b.bottom.toFloat(), paint)
+                    if (filled <= left) continue
+                    if (color == runColor && left <= runRight) {
+                        runRight = maxOf(runRight, filled)
+                    } else {
+                        flush()
+                        runLeft = left
+                        runRight = filled
+                        runColor = color
+                    }
                 }
+                flush()
             }
             canvas.restore()
         }

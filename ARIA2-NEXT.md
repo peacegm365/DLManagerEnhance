@@ -34,8 +34,10 @@ Xiaomi rows, and removing the manifest does not trash their finished files.
 For eD2k links without explicit sources, configure eD2k servers or a trusted
 Kad `nodes.dat` in the module's network settings.
 Without the library, HTTP stays on Kotlin and Xiaomi keeps its original protocol handlers.
-A provider that has loaded this library requires a process restart for module
-updates; it rejects hot reload rather than leave an old engine running.
+Hot reload reuses the original JNI owner when the native library bytes match
+and all download handles have been released. Paused/completed native task mappings
+are handed to the new module loader. Active handles defer reload; changing the
+native library requires restarting the download service process.
 
 
 From an external build directory, use the local patched aria2-next source
@@ -64,3 +66,54 @@ bash tools/aria2-jni-smoke/run.sh /external/build/aria2/jni/libdlmen_aria2.so \
 
 This test does not exercise Xiaomi's task hooks, magnet metadata discovery or
 peer-to-peer transfer.
+
+## List imports and Rayburst defaults
+
+The list preferences use the existing asynchronous input dialog. URL import is
+available for additional trackers, excluded trackers, eD2k server addresses,
+eD2k server-list files and Kad node files. Import dialogs prefill the sources
+below, then remember the last successfully imported URL for each preference.
+The source URLs are suggestions: opening settings does not fetch or activate them.
+
+| Preference | Initial import URL |
+| --- | --- |
+| Additional trackers | https://trackerslist.com/best.txt |
+| Excluded trackers | https://raw.githubusercontent.com/ngosang/trackerslist/master/blacklist.txt |
+| eD2k server addresses / server-list file | https://upd.emule-security.org/server.met |
+| Kad node file | https://upd.emule-security.org/nodes.dat |
+
+These endpoints returned HTTP 200 during development on 2026-12-11 (UTC+8).
+Tracker imports remove duplicates, blank lines and comments, including the
+inline explanations in the exclusion source. WebTorrent trackers are skipped.
+The eD2k address preference accepts either `server.met` or `HOST:PORT` lines;
+file imports retain validated data in the download provider's private storage.
+An invalid response does not replace the saved configuration. List preference
+cards show address counts; other text previews are capped at 100 characters.
+Module rows limit titles to two lines and summaries to three lines with ellipsis;
+the editor retains the full value. A downloaded bootstrap file that cannot be
+stored through the provider bridge reports a service/save error and asks for the
+download service process to restart, rather than reporting a network failure.
+Older module versions that reject native hot reload need that process restarted
+once to load the new handoff implementation.
+
+List requests use the configured `all-proxy`, `no-proxy` and User-Agent, with a
+15-second deadline and bounded response bodies. HTTP proxy authentication is
+supported; authenticated SOCKS proxies are rejected with a specific error.
+A configured proxy failure is reported without retrying directly.
+
+Following [Rayburst's engine configuration](https://github.com/AnInsomniacy/rayburst/blob/e0334ec/src-tauri/binaries/aria2.conf),
+new native BT tasks default to `bt-first-last-piece-first=true`, and native
+BT/eD2k tasks default to `detach-share-only=true`. Both are exposed as switches
+in the BitTorrent settings. They prioritize file header/trailer pieces and
+keep sharing tasks from consuming download concurrency slots. Existing user
+choices take precedence. The engine already checkpoints resume state every
+10 seconds; no extra checkpoint loop is needed.
+
+The import design was checked against Rayburst's
+[eD2k bootstrap handling](https://github.com/AnInsomniacy/rayburst/blob/e0334ec/src-tauri/src/commands/ed2k.rs)
+and [list fetching](https://github.com/AnInsomniacy/rayburst/blob/e0334ec/src-tauri/src/services/engine_fetch.rs).
+This Android integration keeps the existing OkHttp and provider bridge rather
+than creating hidden native download tasks for small configuration lists.
+es/engine_fetch.rs).
+This Android integration keeps the existing OkHttp and provider bridge rather
+than creating hidden native download tasks for small configuration lists.

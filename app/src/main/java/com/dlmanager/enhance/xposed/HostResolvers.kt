@@ -686,9 +686,13 @@ object HostResolvers {
         methods(
             MethodMatcher.create().paramCount(2).returnType("boolean")
                 .modifiers(Modifier.PUBLIC or Modifier.STATIC)
-                .addParamType("android.content.Context").addParamType(model),
+                .addParamType("android.content.Context").addParamType(model)
+                .usingEqStrings(".apk")
+                .addInvoke("Landroid/content/pm/PackageManager;->getPackageArchiveInfo(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;"),
             cl, label = "apkOpen",
-        ).firstOrNull { it.returnType == Boolean::class.javaPrimitiveType }
+        ).singleOrNull() ?: sequenceOf("T0.r" to "u", "S0.r" to "z").mapNotNull { (owner, name) ->
+            runCatching { load(owner, cl)?.getDeclaredMethod(name, Context::class.java, model) }.getOrNull()
+        }.firstOrNull { Modifier.isStatic(it.modifiers) && it.returnType == Boolean::class.javaPrimitiveType }
     }
 
     /** 任务详情 Activity 里绑定模型的 void 方法（126.07=C(K0.b) / 126.03.24=F(J0.a)） */

@@ -2,7 +2,9 @@ package com.dlmanager.enhance.xposed
 
 import android.os.Process
 import android.util.Log
+import com.dlmanager.enhance.engine.Aria2Native
 import com.dlmanager.enhance.engine.Bridge
+import java.io.File
 import com.dlmanager.enhance.engine.Settings
 import com.dlmanager.enhance.engine.XunleiHooks
 import com.dlmanager.enhance.module.BuildConfig
@@ -31,21 +33,43 @@ class ModuleEntry : XposedModule() {
     @Synchronized
     override fun onHotReloading(param: HotReloadingParam): Boolean {
         if (hosts.isEmpty()) return false
-        // Keep only platform containers and host objects across module class loaders.
-        param.setSavedInstanceState(hosts.map { (pkg, host) ->
-            arrayOf<Any>(pkg, host.first, host.second.toTypedArray())
-        }.toTypedArray())
-        if (ModuleRuntime.PROVIDER_PKG in hosts && !Bridge.stopForReload()) {
-            log("reload deferred: restart DownloadProvider if the native engine has been loaded, or retry after tasks stop")
-            return false
+        var native: Array<Any>? = null
+        var mappings: Array<android.os.Bundle>? = null
+        if (ModuleRuntime.PROVIDER_PKG in hosts) {
+            if (Aria2Native.inUse) {
+                native = try {
+                    val app = Class.forName("android.app.ActivityThread")
+                        .getMethod("currentApplication").invoke(null) as android.app.Application
+                    val info = app.packageManager.getApplicationInfo(ModuleRuntime.MODULE_PKG, 0)
+                    Aria2Native.saveForReload(File(info.nativeLibraryDir, "libdlmen_aria2.so"))
+                } catch (error: Exception) {
+                    log("reload deferred: ${error.message}; restart DownloadProvider process")
+                    return false
+                }
+            }
+            if (!Bridge.stopForReload()) {
+                log("reload deferred: download handles or transfers still active; retry after release")
+                return false
+            }
+            mappings = Bridge.saveNativeMappings()
         }
+        // Platform containers cross loaders; the original JNI owner stays alive for the native runtime.
+        param.setSavedInstanceState(arrayOf("dlmen-reload-v2", hosts.map { (pkg, host) ->
+            arrayOf<Any>(pkg, host.first, host.second.toTypedArray())
+        }.toTypedArray(), native, mappings))
         return true
     }
 
     @Synchronized
     override fun onHotReloaded(param: HotReloadedParam) {
         super.onHotReloaded(param)
-        when (val saved = param.savedInstanceState) {
+        var saved = param.savedInstanceState
+        if (saved is Array<*> && saved.firstOrNull() == "dlmen-reload-v2") {
+            (saved.getOrNull(2) as? Array<*>)?.let(Aria2Native::restoreAfterReload)
+            (saved.getOrNull(3) as? Array<*>)?.let(Bridge::restoreNativeMappings)
+            saved = saved.getOrNull(1)
+        }
+        when (saved) {
             is Array<*> -> for (item in saved) {
                 val host = item as? Array<*> ?: continue
                 val pkg = host.getOrNull(0) as? String ?: continue
@@ -88,7 +112,6 @@ class ModuleEntry : XposedModule() {
                 install("NewDownloadHooks") { NewDownloadHooks.install(this, cl) }
                 install("LocalNameHooks") { LocalNameHooks.install(this, cl) }
                 install("BtEnqueueDiag") { BtEnqueueDiag.install(this, cl) }
-                install("BtOpenHooks") { BtOpenHooks.install(this, cl) }
                 install("DetailTabHooks") { DetailTabHooks.install(this, cl) }
             }
         }

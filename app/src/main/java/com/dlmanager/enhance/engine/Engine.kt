@@ -224,7 +224,7 @@ object Engine {
             val targetFolder = if (configuredDir.startsWith("/")) configuredDir else folder
             val t = Task(id, hostId, url, targetFolder, name, headers)
             t.automaticName = automaticName
-            t.configuredConnections = connections ?: settings.int("max-connection-per-server")
+            t.configuredConnections = minOf(settings.int("split"), connections ?: settings.int("max-connection-per-server"))
             val limit = if (speedLimit > 0) speedLimit else settings.bytes("max-download-limit")
             if (limit > 0) taskBuckets.getOrPut(id) { Bucket() }.limit = limit
             tasks[id] = t
@@ -391,7 +391,7 @@ object Engine {
         val segments = task.segments
         val minSplit = settings.bytes("min-split-size").coerceAtLeast(64L * 1024)
         val lanes = if (task.total > 0 && task.rangeSupported) minOf(
-            settings.int("split"), task.configuredConnections, (task.total / minSplit).coerceIn(1, 64).toInt(),
+            task.configuredConnections, (task.total / minSplit).coerceIn(1, 64).toInt(),
         ).coerceAtLeast(1) else 1
         val resume = settings.bool("continue") && task.rangeSupported && segments.isNotEmpty() &&
             segments.last().to == task.total - 1
@@ -409,7 +409,6 @@ object Engine {
         }
         // Bootstrap up to `lanes` from the unowned ranges, reserving enough bytes per lane.
         while (segments.count { it.status == 0 } < lanes && splitTail(task, minSplit) != null) Unit
-        task.configuredConnections = lanes
         lanes
     }
 
@@ -653,8 +652,8 @@ object Engine {
                 task.state == State.COMPLETED -> 3
                 seg.finished -> 3
                 seg.status == 4 -> 4
-                seg.status == 2 -> 2
-                seg.status == 1 -> 1
+                task.state == State.DOWNLOADING && seg.status == 2 -> 2
+                (task.state == State.CONNECTING || task.state == State.DOWNLOADING) && seg.status == 1 -> 1
                 else -> 0
             }
         }

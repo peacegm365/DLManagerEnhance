@@ -2,6 +2,7 @@ package com.dlmanager.enhance.engine
 
 import android.content.Context
 import android.os.Environment
+import android.os.Bundle
 import com.dlmanager.enhance.xposed.Trace
 import org.json.JSONObject
 import java.io.File
@@ -70,7 +71,7 @@ object Bridge {
 
     @Synchronized
     fun stopForReload(): Boolean {
-        if (tasks.isNotEmpty() || Aria2Native.inUse || !Engine.stopIfIdle()) return false
+        if (tasks.isNotEmpty() || !Engine.stopIfIdle()) return false
         reloading = true
         return true
     }
@@ -79,6 +80,43 @@ object Bridge {
         appCtx = context.applicationContext
         runCatching { Engine.ensureInit(context) }
             .onFailure { Trace.log("engine init failed", it) }
+    }
+
+    @Synchronized
+    fun saveNativeMappings(): Array<Bundle> = nativeByHost.values.map { entry ->
+        Bundle().apply {
+            putString("url", entry.url); putString("name", entry.name); putString("folder", entry.folder)
+            putLong("hostId", entry.hostId); putString("kind", entry.kind.name)
+            putString("mediaMode", entry.mediaMode); putBoolean("automaticName", entry.automaticName)
+            putString("resolvedPath", entry.resolvedPath); putString("nativeGid", entry.nativeGid)
+            putLong("metadataLength", entry.metadataLength); putString("nativeFiles", entry.nativeFiles.toString())
+            putIntArray("excluded", entry.excluded.toIntArray()); putInt("fileCount", entry.fileCount)
+            putLong("fileSize", entry.fileSize); putLong("pendingSpeedLimit", entry.pendingSpeedLimit)
+            putBoolean("removeFileOnRelease", entry.removeFileOnRelease)
+            putBoolean("deletedOnRelease", entry.deletedOnRelease)
+            putBundle("headers", Bundle().apply { entry.headers.forEach { (key, value) -> putString(key, value) } })
+        }
+    }.toTypedArray()
+
+    @Synchronized
+    fun restoreNativeMappings(saved: Array<*>) {
+        for (item in saved) {
+            val data = item as Bundle
+            val entry = TaskEntry(requireNotNull(data.getString("url")), requireNotNull(data.getString("name")),
+                requireNotNull(data.getString("folder")), data.getLong("hostId"))
+            entry.kind = NativeTasks.Kind.valueOf(requireNotNull(data.getString("kind")))
+            entry.mediaMode = data.getString("mediaMode"); entry.automaticName = data.getBoolean("automaticName")
+            entry.resolvedPath = data.getString("resolvedPath"); entry.nativeGid = data.getString("nativeGid")
+            entry.metadataLength = data.getLong("metadataLength"); entry.nativeFiles = org.json.JSONArray(data.getString("nativeFiles"))
+            data.getIntArray("excluded")?.forEach(entry.excluded::add); entry.fileCount = data.getInt("fileCount")
+            entry.fileSize = data.getLong("fileSize"); entry.pendingSpeedLimit = data.getLong("pendingSpeedLimit")
+            entry.removeFileOnRelease = data.getBoolean("removeFileOnRelease")
+            entry.deletedOnRelease = data.getBoolean("deletedOnRelease")
+            data.getBundle("headers")?.let { headers ->
+                for (key in headers.keySet()) headers.getString(key)?.let { entry.headers[key] = it }
+            }
+            nativeByHost[entry.hostId] = entry
+        }
     }
 
     fun hasTask(tid: Long): Boolean = tasks.containsKey(tid)
@@ -244,7 +282,7 @@ object Bridge {
     fun startTask(tid: Long): Int {
         val entry = tasks[tid] ?: return LXL_FAIL
         return runCatching {
-            entry.nativeGid?.let { NativeTasks.resume(it); return@runCatching LXL_SUCCESS }
+            entry.nativeGid?.let { NativeTasks.resume(it, entry); return@runCatching LXL_SUCCESS }
             if (entry.engineId < 0) {
                 File(entry.folder).mkdirs()
                 val ctx = appCtx
@@ -257,7 +295,7 @@ object Bridge {
                         if (entry.kind == NativeTasks.Kind.TORRENT) {
                             NativeTasks.change(prevGid, "select-file", entry.selectedFiles())
                         }
-                        NativeTasks.resume(prevGid)
+                        NativeTasks.resume(prevGid, entry)
                         prevGid
                     } else NativeTasks.start(entry)
                     if (entry.hostId >= 0) nativeByHost[entry.hostId] = entry
@@ -330,6 +368,14 @@ object Bridge {
         if (entry.metadataLength < 0) entry.nativeGid?.let { gid ->
             runCatching { NativeTasks.remove(gid) }.onFailure { Trace.log("native remove failed", it) }
         }
+    }
+
+    internal fun nativePerServerLimit(hostId: Long): Int? {
+        val entry = nativeByHost[hostId]?.takeIf {
+            it.kind == NativeTasks.Kind.URI && (it.url.startsWith("http://", true) || it.url.startsWith("https://", true) || it.url.startsWith("sftp://", true))
+        } ?: return null
+        val gid = entry.nativeGid ?: return null
+        return runCatching { NativeTasks.perServerLimit(gid) }.getOrNull()
     }
 
     internal fun nativeStatus(hostId: Long, pieces: Boolean = false): JSONObject? {
@@ -444,13 +490,9 @@ object Bridge {
         return LXL_SUCCESS
     }
 
-    internal fun applyResolvedPath(tid: Long, state: Any): Boolean {
-        val entry = tasks[tid]?.takeIf { it.automaticName } ?: return false
-        val path = entry.resolvedPath ?: Engine.task(entry.engineId)?.takeIf { it.nameResolved }?.path?.absolutePath
-            ?: return false
-        if (str(state, "mFilename") == path) return false
-        setField(state, "mFilename", path)
-        return true
+    internal fun resolvedAutomaticPath(tid: Long): String? {
+        val entry = tasks[tid]?.takeIf { it.automaticName } ?: return null
+        return entry.resolvedPath ?: Engine.task(entry.engineId)?.takeIf { it.nameResolved }?.path?.absolutePath
     }
 
     /** 下载头阶段：回填长度，避免宿主自己 HEAD 拿到与 Range 不一致的大小 */

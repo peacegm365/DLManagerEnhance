@@ -10,7 +10,9 @@ import android.text.SpannableString
 import android.text.style.ForegroundColorSpan
 import android.widget.EditText
 import android.widget.Toast
+import com.dlmanager.enhance.engine.Ed2kBootstrap
 import com.dlmanager.enhance.engine.Options
+import com.dlmanager.enhance.engine.RemoteLists
 import com.dlmanager.enhance.engine.Settings
 import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Method
@@ -71,12 +73,16 @@ object SettingsHooks {
         Trace.log("MODULE BUILD=20261201-resolver SettingsHooks.install begin")
         runCatching { ChoiceRow.install(api, cl) }
             .onFailure { Trace.log("choice row hook FAIL", it) }
+        runCatching { hookModuleTextRows(api, cl) }
+            .onFailure { Trace.log("text row hook FAIL", it) }
         runCatching { hookModuleSwitchRows(api, cl) }
             .onFailure { Trace.log("switch row hook FAIL", it) }
         runCatching { hookSettingsScreen(api, cl) }
             .onFailure { Trace.log("settings screen hook FAIL: $it") }
         runCatching { hookModuleSettingsPage(api, cl) }
             .onFailure { Trace.log("module settings page hook FAIL: $it") }
+        runCatching { traceSettingsFinish(api, cl) }
+            .onFailure { Trace.log("settings finish trace hook FAIL", it) }
         runCatching { killInfoFlowFeatures(api, cl) }
             .onFailure { Trace.log("infoflow kill FAIL: $it") }
         runCatching { hookDownloadDirPersistence(api, cl) }
@@ -113,6 +119,46 @@ object SettingsHooks {
                 } else chain.proceed()
             }
             Trace.log("download_path default setter hook installed (${m.declaringClass.name}.${m.name})")
+        }
+    }
+
+    internal fun limitTextRow(row: android.view.View) {
+        (row.findViewById<android.view.View>(android.R.id.title) as? android.widget.TextView)?.apply {
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        (row.findViewById<android.view.View>(android.R.id.summary) as? android.widget.TextView)?.apply {
+            maxLines = 3
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+    }
+
+    private fun hookModuleTextRows(api: XposedInterface, cl: ClassLoader) {
+        val bind = HostResolvers.preferenceClass(cl).getDeclaredMethod(
+            "onBindViewHolder", HostResolvers.preferenceViewHolderClass(cl))
+        api.hook(bind).intercept { chain ->
+            val result = chain.proceed()
+            runCatching {
+                val pref = chain.getThisObject() ?: return@runCatching
+                val key = pref.javaClass.getMethod("getKey").invoke(pref) as? String
+                if (key?.startsWith("pref_dlm_") != true) return@runCatching
+                val holder = chain.getArg(0) ?: return@runCatching
+                val row = holder.javaClass.getField("itemView").get(holder) as? android.view.View
+                    ?: return@runCatching
+                limitTextRow(row)
+            }.onFailure { Trace.log("text row bind failed", it) }
+            result
+        }
+    }
+
+    internal fun textPreview(option: String, value: String): String {
+        if (value.isBlank()) return value
+        if (option in listOf("bt-tracker", "bt-exclude-tracker", "ed2k-server")) {
+            val count = value.split(',').count { it.isNotBlank() }
+            return if (value == "*") "排除全部 Tracker" else "已设置 $count 个地址，点击查看或编辑"
+        }
+        return value.replace(Regex("[\\r\\n]+"), " ").let {
+            if (it.length > 100) it.take(100) + "…" else it
         }
     }
 
@@ -550,6 +596,27 @@ object SettingsHooks {
         }.onFailure { Trace.log("InfoFlowSettingActivity hook FAIL: $it") }
     }
 
+    private fun traceSettingsFinish(api: XposedInterface, cl: ClassLoader) {
+        val appCompat = Class.forName("miuix.appcompat.app.AppCompatActivity", false, cl)
+        // realFinish can also be called directly by Miuix's floating-page switcher.
+        for (name in listOf("finish", "realFinish")) {
+            val method = appCompat.getDeclaredMethod(name)
+            api.hook(method).intercept { chain ->
+                val activity = chain.getThisObject() as? Activity
+                if (activity != null) {
+                    runCatching {
+                        val page = if (activity.javaClass.name == INFOFLOW_ACTIVITY) "module" else settingsPage(activity)
+                        if (page != null && Trace.isEnabled()) {
+                            val calls = Throwable().stackTrace.take(30).joinToString("\n  ")
+                            Trace.log("settings close page=$page method=$name\n  $calls")
+                        }
+                    }
+                }
+                chain.proceed()
+            }
+        }
+    }
+
     private fun rebuildModuleSettings(fragment: Any?, cl: ClassLoader) {
         if (fragment == null) return
         val findPref = HostResolvers.findPreferenceMethod(cl) ?: run {
@@ -811,11 +878,29 @@ object SettingsHooks {
                                 value[0] = text
                                 summary()
                             }
-                            if (key == keyOf("bt-tracker")) {
+                            val importOption = listOf("bt-tracker", "bt-exclude-tracker", "ed2k-server",
+                                Ed2kBootstrap.SERVERS, Ed2kBootstrap.NODES).firstOrNull { key == keyOf(it) }
+                            if (importOption != null) {
                                 showTextInput(act, cl, title, value[0], default, save = saveValue,
                                     action = "从 URL 导入" to {
-                                        showTextInput(act, cl, "从 URL 导入 Tracker", TrackerList.RECOMMENDED_URL,
-                                            "每行一个 Tracker 的纯文本列表", fetch = TrackerList::fetch, save = saveValue)
+                                        val sources = act.getSharedPreferences("dlm_list_sources", Context.MODE_PRIVATE)
+                                        val source = sources.getString(importOption, null)
+                                            ?: RemoteLists.recommendedUrl(importOption)
+                                        var importedUrl = source
+                                        showTextInput(act, cl, "从 URL 导入$title", source, "HTTP 或 HTTPS 列表地址",
+                                            fetch = { url ->
+                                                val result = when (importOption) {
+                                                    "bt-tracker", "bt-exclude-tracker" -> TrackerList.fetch(url)
+                                                    "ed2k-server" -> Ed2kBootstrap.fetchServers(url)
+                                                    else -> Settings.fetchEd2kBootstrap(act, importOption, url)
+                                                }
+                                                importedUrl = url
+                                                result
+                                            },
+                                            save = { result ->
+                                                saveValue(result)
+                                                sources.edit().putString(importOption, importedUrl).apply()
+                                            })
                                     })
                             } else {
                                 showTextInput(act, cl, title, value[0], default, save = saveValue)
@@ -891,7 +976,7 @@ object SettingsHooks {
                         } catch (error: CancellationException) {
                             throw error
                         } catch (error: Exception) {
-                            reportFailure(error, "获取 Tracker 列表失败，请检查网络和地址")
+                            reportFailure(error, "获取列表失败，请检查网络和地址")
                         } finally {
                             ok.isEnabled = true
                             input.isEnabled = true
