@@ -60,12 +60,12 @@ object Options {
             "max-connection-per-server", "多线程下载数",
             "单个任务连接同一服务器的线程上限，实际数量受分段数和文件大小限制", 16, 1, 64, "线程", Group.BASIC,
         ),
-        sw("dynamic-split", "动态分段", "直连 HTTP(S) 下载时，空闲线程可接手慢线程未下载的部分。关闭后仍可多线程下载", true, Group.BASIC),
+        sw("dynamic-split", "动态分段", "直连 HTTP(S) 下载时，空闲线程可接手慢分段。关闭后仍可并行下载", true, Group.BASIC),
         sw("continue", "断点续传", "关闭后每次重新下载，不沿用已有分片", true, Group.BASIC),
         sw("auto-save-session", "自动保存会话", "重启后恢复未完成的下载", true, Group.BASIC),
 
         // ---------------- 连接 ----------------
-        num("split", "分段数", "未单独设置时跟随多线程下载数；手动设置后取两者较小值", 16, 1, 64, "段", Group.CONNECTION),
+        num("split", "分段数", "初始分段上限，默认 16 段。调高线程数不会改变此值", 16, 1, 64, "段", Group.CONNECTION),
         size(
             "min-split-size", "最小分段大小",
             "文件小于该值的整数倍时不继续拆段", 512, 1048576, Group.CONNECTION,

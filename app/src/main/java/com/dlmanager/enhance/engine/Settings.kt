@@ -38,8 +38,7 @@ object Settings {
 
     /** 内存快照：选项名 → 原始字符串值 */
     class Values(private val map: MutableMap<String, String> = LinkedHashMap()) {
-        operator fun get(name: String): String = map[name]
-            ?: if (name == "split") int("max-connection-per-server").toString() else Options.get(name)?.default.orEmpty()
+        operator fun get(name: String): String = map[name] ?: Options.get(name)?.default.orEmpty()
         operator fun set(name: String, value: String) {
             map[name] = value
         }
