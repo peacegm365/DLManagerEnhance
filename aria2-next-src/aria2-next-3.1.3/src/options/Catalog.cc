@@ -33,6 +33,7 @@ constexpr std::array catalog{
   // HTTP, HTTPS and SFTP
   OptionSpec{"split", 's', Integer, "16", TG, "http", "Connections used for one download.", 1, 256},
   OptionSpec{"max-connection-per-server", 'x', Integer, "16", TG, "http", "Connections to one host for one download.", 1, 256},
+  OptionSpec{"dynamic-split", 0, Flag, "true", TG, "http", "Allow idle connections to split active ranges on single-source HTTP(S) downloads."},
   OptionSpec{"min-split-size", 'k', Size, "1M", TG, "http", "Smallest range that is split for another connection.", 16 << 10, 1 << 30},
   OptionSpec{"timeout", 't', Integer, "60", TG, "http", "Seconds without received data before a connection is retried.", 1, 600},
   OptionSpec{"connect-timeout", 0, Integer, "60", TG, "http", "Seconds allowed for connecting.", 1, 600},

@@ -716,7 +716,7 @@ void HttpTask::measureFamilies()
   }
 }
 
-void HttpTask::launch()
+void HttpTask::launch(double helperSpeed)
 {
   if (phase_ != Phase::Probing && phase_ != Phase::Running) {
     return;
@@ -782,7 +782,7 @@ void HttpTask::launch()
       startWorker(id, slot, *source, 0, unbounded);
       break;
     }
-    const auto range = planner_.assign(id);
+    const auto range = planner_.assign(id, std::exchange(helperSpeed, 0.0));
     if (!range) {
       break;
     }
@@ -1320,6 +1320,16 @@ void HttpTask::outputReady(std::error_code error)
     return;
   }
   phase_ = Phase::Running;
+  if (parallel() && pooled()) {
+    const auto url = uri::parse(sources_.front().uri);
+    if (url && (url->scheme == "http" || url->scheme == "https")) {
+      // Size the first batch to the host budget, including previous 429/503s.
+      syncHost();
+      const auto lanes = allowedConnections();
+      planner_.planInitial(lanes > 0 ? lanes : configuredConnections(),
+                           options().flag("dynamic-split"));
+    }
+  }
   checkpoint();
   for (auto& [offset, data] : std::exchange(held_, {})) {
     write(offset, std::move(data));
@@ -1515,6 +1525,13 @@ void HttpTask::finished(Worker& worker, int code)
   const bool short_ = code == CURLE_OK && planned && !worker.done &&
                       planned->position < planned->end;
   const auto slot = worker.slot;
+  // Wait for three speed samples. Short bursts poorly predict a new request.
+  const auto helperSpeed = planned && planned->age >= 3 * tickSeconds &&
+                                   worker.status == 206 && pooled() &&
+                                   limit_.unlimited() &&
+                                   engine().http().downloadLimit().unlimited()
+                               ? planned->speed
+                               : 0.0;
   retireWorker(worker);
   if (short_) {
     slotFailed(slot, ErrorCode::Network,
@@ -1522,7 +1539,7 @@ void HttpTask::finished(Worker& worker, int code)
     return;
   }
   tryFinish();
-  launch();
+  launch(helperSpeed);
 }
 
 void HttpTask::failedResponse(Worker& worker, int code)
@@ -2161,8 +2178,13 @@ void HttpTask::recycleSlow(Clock::time_point now, int64_t tickBytes)
       unflushed_ > writeBudget / 2) {
     return;
   }
-  const auto measured = [](const SegmentPlanner::Worker* planned) {
-    return planned && planned->receiving && planned->age >= slowGraceSeconds;
+  // Start the sustained-slow check earlier when peers provide a baseline.
+  // Never drop a working connection while the host is throttling requests.
+  const bool early = pooled() && workers_.size() > 1 &&
+                     options().flag("dynamic-split") && !recycled_;
+  const auto measured = [early](const SegmentPlanner::Worker* planned) {
+    return planned && planned->receiving &&
+           planned->age >= (early ? 2.0 : slowGraceSeconds);
   };
   // Judge the last replacement once its connection showed its speed.
   if (recycled_) {
@@ -2221,7 +2243,9 @@ void HttpTask::recycleSlow(Clock::time_point now, int64_t tickBytes)
   // A source that refuses more connections, or whose signed link has
   // expired, would refuse the replacement: the slow connection is all there is.
   if (const auto& source = sources_[slowest->source];
-      source.refusesMore || source.expired || linkExpired(source)) {
+      source.refusesMore || source.expired || linkExpired(source) ||
+      now < source.readyAt ||
+      (pooled() && engine().http().hosts().limit(hostKey()) > 0)) {
     slowest->slowTicks = 0;
     return;
   }

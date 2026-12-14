@@ -48,6 +48,14 @@ object Engine {
     class Segment(val from: Long, @Volatile var to: Long, @Volatile var current: Long) {
         // Accessed under the task's segment lock by the writer and planner.
         internal var pending: Int = 0
+        internal var requestStart = 0L
+        internal var requestOffset = 0L
+
+        internal fun rate(now: Long): Double {
+            val elapsed = now - requestStart
+            return if (elapsed < 1_500_000_000L) 0.0 else (current - requestOffset) * 1e9 / elapsed
+        }
+
         val length: Long get() = if (to >= from) to - from + 1 else 0
         /** 0 未开始 / 1 连接中 / 2 接收数据 / 3 完成 / 4 失败 */
         @Volatile var status: Int = 0
@@ -301,7 +309,9 @@ object Engine {
         }
         if (task.total < 0 || task.segments.isEmpty()) probe(task)
         runContext.ensureActive()
-        val lanes = plan(task)
+        val dynamic = settings.bool("dynamic-split")
+        val minSplit = Settings.parseSize(settings.get("min-split-size")).coerceIn(64L shl 10, 1L shl 30)
+        val lanes = plan(task, minSplit, dynamic)
         task.partsDir.mkdirs()
         val parallel = task.rangeSupported && lanes > 1
         val http = client(task, parallel)
@@ -313,15 +323,17 @@ object Engine {
         coroutineScope {
             repeat(lanes) {
                 launch {
+                    var previous: Segment? = null
                     while (true) {
                         val seg = synchronized(task.segments) {
                             val next = task.segments.firstOrNull { it.status == 0 }
-                                ?: if (parallel) splitTail(task) else null
+                                ?: if (parallel && dynamic) splitTail(task, minSplit, previous) else null
                             next?.apply {
                                 status = 1
                             }
                         } ?: break
                         downloadSegment(task, seg, partFile(task, seg), http)
+                        previous = seg
                     }
                 }
             }
@@ -387,9 +399,8 @@ object Engine {
 
     private fun partFile(task: Task, seg: Segment) = File(task.partsDir, seg.from.toString())
 
-    private fun plan(task: Task): Int = synchronized(task.segments) {
+    private fun plan(task: Task, minSplit: Long, dynamic: Boolean): Int = synchronized(task.segments) {
         val segments = task.segments
-        val minSplit = settings.bytes("min-split-size").coerceAtLeast(64L * 1024)
         val lanes = if (task.total > 0 && task.rangeSupported) minOf(
             task.configuredConnections, (task.total / minSplit).coerceIn(1, 64).toInt(),
         ).coerceAtLeast(1) else 1
@@ -398,7 +409,14 @@ object Engine {
         if (!resume) {
             segments.clear()
             task.partsDir.deleteRecursively()
-            segments += Segment(0, maxOf(task.total - 1, -1), 0)
+            // AB-style balanced initial ranges, with the existing minimum and lane cap.
+            val size = task.total.coerceAtLeast(0) / lanes
+            var start = 0L
+            repeat(lanes) { index ->
+                val end = start + size + if (index < task.total % lanes) 1 else 0
+                segments += Segment(start, end - 1, start)
+                start = end
+            }
         }
         for (seg in segments) {
             val file = partFile(task, seg)
@@ -407,24 +425,33 @@ object Engine {
             seg.current = seg.from + if (file.isFile && length <= seg.length) length else 0L
             seg.status = if (seg.finished && file.isFile) 3 else 0
         }
-        // Bootstrap up to `lanes` from the unowned ranges, reserving enough bytes per lane.
-        while (segments.count { it.status == 0 } < lanes && splitTail(task, minSplit) != null) Unit
+        // Resume at the saved offsets, even when the connection count changed.
+        while (resume && dynamic && segments.count { it.status == 0 } < lanes) {
+            splitTail(task, minSplit) ?: break
+        }
         lanes
     }
 
-    /**
-     * AB Download Manager rule: halve the largest remaining splittable part.
-     * Include pending writes in the original lane and keep ownership disjoint.
-     */
-    private fun splitTail(task: Task, least: Long = settings.bytes("min-split-size").coerceAtLeast(64L * 1024)): Segment? {
+    // Called under the segment lock. Pending writes stay with the original worker.
+    private fun splitTail(task: Task, least: Long, helper: Segment? = null): Segment? {
         if (!task.rangeSupported || task.total <= 0) return null
+        val now = System.nanoTime()
+        val rate = if (globalBucket.limit == 0L && (taskBuckets[task.id]?.limit ?: 0L) == 0L)
+            helper?.rate(now) ?: 0.0 else 0.0
+        fun weight(s: Segment): Double {
+            val speed = if (s.status == 2) s.rate(now) else 0.0
+            return if (speed > 0 && rate >= 1.5 * speed) minOf(4.0, rate / speed) else 1.0
+        }
         fun remaining(s: Segment) = s.to + 1 - s.current - s.pending
-        val target = task.segments.filter { it.status in 0..2 && remaining(it) / 2 >= least }
-            .maxByOrNull(::remaining) ?: return null
+        val target = task.segments.asSequence()
+            .filter { it.status in 0..2 && remaining(it) / 2 >= least }
+            .maxByOrNull { remaining(it) * weight(it) } ?: return null
         val start = target.current + target.pending
         val end = target.to + 1
         val bytes = end - start
-        var cut = start + bytes / 2 + bytes % 2
+        val ratio = weight(target)
+        val keep = if (ratio == 1.0) bytes - bytes / 2 else (bytes / (1 + ratio)).toLong().coerceAtLeast(least)
+        var cut = start + keep
         val aligned = cut - cut % 4096
         if (aligned >= start + least) cut = aligned
         target.to = cut - 1
@@ -441,6 +468,8 @@ object Engine {
                 seg.status = 1
                 val builder = Request.Builder().url(task.url)
                 applyHeaders(builder, task)
+                seg.requestOffset = seg.current
+                seg.requestStart = System.nanoTime()
                 val requestedEnd = seg.to
                 if (task.rangeSupported) builder.header("Range", "bytes=${seg.current}-$requestedEnd")
                 else seg.current = seg.from
@@ -784,7 +813,8 @@ object Engine {
                     task.segments += Segment(from, to, current)
                 }
             }
-            task.configuredConnections = task.segments.size.coerceAtLeast(1)
+            // Saved ranges include completed parts and dynamically reassigned tails.
+            task.configuredConnections = minOf(settings.int("split"), settings.int("max-connection-per-server"))
             restored += task
             if (id >= nextId) nextId = id + 1
         }

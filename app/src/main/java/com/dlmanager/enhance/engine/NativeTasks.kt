@@ -31,7 +31,7 @@ internal object NativeTasks {
                 settings.get(key).takeIf(String::isNotBlank)?.let { options.put(key, it) }
             }
         } else if (entry.url.startsWith("http://", true) || entry.url.startsWith("https://", true)) {
-            for (key in listOf("media-format", "media-video", "media-audio", "media-subtitles", "media-record-time")) {
+            for (key in listOf("dynamic-split", "media-format", "media-video", "media-audio", "media-subtitles", "media-record-time")) {
                 settings.get(key).takeIf(String::isNotBlank)?.let { options.put(key, it) }
             }
         }
@@ -139,6 +139,9 @@ internal object NativeTasks {
                 val settings = Settings.load()
                 val limits = JSONObject().put("split", settings.get("split"))
                     .put("max-connection-per-server", settings.get("max-connection-per-server"))
+                if (entry.url.startsWith("http://", true) || entry.url.startsWith("https://", true)) {
+                    limits.put("dynamic-split", settings.get("dynamic-split"))
+                }
                 Aria2Native.call("aria2.changeOption", args(id, limits))
             }
             when (state) {

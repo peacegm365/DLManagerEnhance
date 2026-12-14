@@ -280,3 +280,121 @@ TEST_CASE("a split never leaves an empty range")
     }
   }
 }
+
+TEST_CASE("a probe and two requests share the file evenly with splitting off")
+{
+  SegmentPlanner planner(MiB);
+  planner.place(1, 0, aria2::http::unbounded);
+  planner.setLength(3 * MiB + 1);
+  planner.receive(1, 4096);
+  planner.planInitial(3, false);
+  CHECK(planner.worker(1)->end == MiB + 1);
+  CHECK(planner.assign(2) == Range{MiB + 1, 2 * MiB + 1});
+  CHECK(planner.assign(3) == Range{2 * MiB + 1, 3 * MiB + 1});
+  CHECK(planner.receive(1, MiB) == MiB + 1 - 4096);
+  std::optional<int> cancelled;
+  CHECK_FALSE(planner.extend(1, cancelled));
+  planner.release(1);
+  CHECK_FALSE(planner.assign(4, 4 * MiB));
+  planner.receive(2, 1024);
+  planner.release(2);
+  CHECK(planner.assign(5) == Range{MiB + 1025, 2 * MiB + 1});
+  planner.receive(5, MiB);
+  planner.receive(3, MiB);
+  CHECK(planner.complete());
+}
+
+TEST_CASE("initial ranges respect minimum size and restored bytes")
+{
+  SegmentPlanner planner(MiB);
+  planner.setLength(5 * MiB);
+  planner.restore({{0, MiB / 2}, {MiB, 3 * MiB}});
+  planner.planInitial(8, false);
+  // Fill the larger missing interval before the partial first part.
+  CHECK(planner.assign(1) == Range{3 * MiB, 4 * MiB});
+  CHECK(planner.assign(2) == Range{4 * MiB, 5 * MiB});
+  CHECK(planner.assign(3) == Range{MiB / 2, MiB});
+  CHECK_FALSE(planner.assign(4));
+  planner.reset();
+  planner.setLength(8 * MiB);
+  CHECK(planner.assign(1) == Range{0, 8 * MiB});
+  CHECK(planner.assign(2) == Range{4 * MiB, 8 * MiB});
+}
+
+TEST_CASE("a fast helper favors a slow tail over a larger fast range")
+{
+  SegmentPlanner planner(MiB);
+  planner.setLength(16 * MiB);
+  planner.planInitial(2, true);
+  REQUIRE(planner.assign(1));
+  REQUIRE(planner.assign(2));
+  planner.receive(1, MiB);
+  planner.receive(2, 3 * MiB);
+  planner.updateSpeed(1, MiB, 2);
+  planner.updateSpeed(2, MiB / 4, 2);
+  planner.noteStartup(0.25);
+  const auto range = planner.assign(3, MiB);
+  REQUIRE(range);
+  CHECK(planner.worker(1)->end == 8 * MiB);
+  CHECK(range->first == planner.worker(2)->end);
+  CHECK(range->second == 16 * MiB);
+  CHECK(range->first > 12 * MiB); // setup time gives the original a head start
+  CHECK(range->first < 13 * MiB);
+  planner.receive(1, 8 * MiB);
+  planner.receive(2, 8 * MiB);
+  planner.receive(3, 8 * MiB);
+  CHECK(planner.complete());
+  CHECK(planner.received().total() == 16 * MiB);
+}
+
+TEST_CASE("every configured lane can start without waiting for a split")
+{
+  for (int lanes : {3, 5, 8, 16, 32, 64}) {
+    SegmentPlanner planner(MiB / 2);
+    planner.setLength(64 * MiB);
+    planner.place(0, 0, 64 * MiB);
+    planner.planInitial(lanes, true);
+    auto cursor = planner.worker(0)->end;
+    for (int id = 1; id < lanes; ++id) {
+      const auto range = planner.assign(id);
+      REQUIRE(range);
+      CHECK(range->first == cursor);
+      const auto part = range->second - cursor;
+      CHECK(part >= 64 * MiB / lanes);
+      CHECK(part <= 64 * MiB / lanes + 1);
+      cursor = range->second;
+    }
+    CHECK(cursor == 64 * MiB);
+  }
+}
+
+TEST_CASE("overlap checks resume when data arrives outside normal assignments")
+{
+  SegmentPlanner planner(MiB);
+  planner.setLength(8 * MiB);
+  planner.planInitial(2, true);
+  REQUIRE(planner.assign(1));
+  REQUIRE(planner.assign(2));
+  planner.receive(1, MiB);
+  CHECK(planner.redundant().empty());
+  planner.restore({{4 * MiB, 8 * MiB}});
+  CHECK(planner.redundant() == std::vector<int>{2});
+  planner.reset();
+  planner.setLength(8 * MiB);
+  planner.place(1, 0, 8 * MiB);
+  planner.place(2, 0, MiB);
+  planner.receive(1, MiB);
+  CHECK(planner.redundant() == std::vector<int>{2});
+}
+
+TEST_CASE("range extension retains covered bytes and joins the next interval")
+{
+  aria2::http::RangeSet set;
+  set.add(0, 100);
+  set.add(200, 300);
+  set.add(20, 80);
+  set.add(100, 150);
+  CHECK(set.ranges() == std::vector<Range>{{0, 150}, {200, 300}});
+  set.add(100, 200);
+  CHECK(set.ranges() == std::vector<Range>{{0, 300}});
+}

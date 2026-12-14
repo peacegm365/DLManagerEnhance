@@ -40,8 +40,36 @@ void SegmentPlanner::setLength(int64_t length)
   }
 }
 
+void SegmentPlanner::planInitial(int connections, bool dynamic)
+{
+  dynamic_ = dynamic;
+  partEnds_.clear();
+  if (length_ <= 0 || connections <= 1) {
+    return;
+  }
+  // Balance the first batch as in AB, keeping the configured minimum.
+  // Unlike repeated halving this also fills three, five or six lanes evenly.
+  const auto count = std::clamp<int64_t>(
+      length_ / std::max<int64_t>(1, minSplit_), 1, connections);
+  const auto size = length_ / count;
+  for (int64_t i = 1; i < count; ++i) {
+    partEnds_.push_back(size * i + std::min(i, length_ % count));
+  }
+  // A probe may already have received bytes while the file was opening.
+  for (auto& [id, worker] : workers_) {
+    const auto next =
+        std::upper_bound(partEnds_.begin(), partEnds_.end(), worker.position);
+    if (next != partEnds_.end()) {
+      worker.end = std::min(worker.end, *next);
+    }
+  }
+}
+
 void SegmentPlanner::restore(const std::vector<Range>& ranges)
 {
+  if (!workers_.empty() && !ranges.empty()) {
+    mayOverlap_ = true;
+  }
   for (const auto& [begin, end] : ranges) {
     received_.add(begin, end);
   }
@@ -49,6 +77,9 @@ void SegmentPlanner::restore(const std::vector<Range>& ranges)
 
 void SegmentPlanner::reset()
 {
+  partEnds_.clear();
+  dynamic_ = true;
+  mayOverlap_ = false;
   received_.clear();
   workers_.clear();
   length_ = -1;
@@ -57,6 +88,9 @@ void SegmentPlanner::reset()
 
 void SegmentPlanner::place(int id, int64_t begin, int64_t requestEnd)
 {
+  if (!workers_.empty() || !received_.empty()) {
+    mayOverlap_ = true;
+  }
   const auto end = length_ >= 0 ? std::min(requestEnd, length_) : requestEnd;
   workers_[id] = Worker{begin, end, requestEnd, false, 0};
 }
@@ -118,37 +152,52 @@ std::optional<Range> SegmentPlanner::largestGap() const
   return best;
 }
 
-std::optional<Range> SegmentPlanner::assign(int id)
+std::optional<Range> SegmentPlanner::assign(int id, double helperSpeed)
 {
   if (length_ < 0) {
     return std::nullopt;
   }
-  if (const auto gap = largestGap()) {
+  if (auto gap = largestGap()) {
+    const auto next =
+        std::upper_bound(partEnds_.begin(), partEnds_.end(), gap->first);
+    if (next != partEnds_.end()) {
+      gap->second = std::min(gap->second, *next);
+    }
     workers_[id] = Worker{gap->first, gap->second, gap->second, false, 0};
     return gap;
   }
-  if (auto range = split(id)) {
+  if (!dynamic_) {
+    return std::nullopt;
+  }
+  if (auto range = split(id, helperSpeed)) {
     return range;
   }
   return race(id);
 }
 
-std::optional<Range> SegmentPlanner::split(int id)
+std::optional<Range> SegmentPlanner::split(int id, double helperSpeed)
 {
-  // AB Download Manager fills a free lane by halving the largest remaining
-  // splittable part. Here receive() already enforces the shortened boundary.
+  // Use only the just-finished request as a hint. Without a reliable
+  // advantage, keep the existing largest-remainder bisection.
   const auto typical = typicalSpeed();
   Worker* victim = nullptr;
-  int64_t longest = 0;
+  double best = 0;
+  double ratio = 1;
   for (auto& [other, worker] : workers_) {
     const auto remaining = worker.end - worker.position;
     const auto least = minSplitFor(expectedSpeed(worker, typical));
     if (worker.end == unbounded || remaining / 2 < least) {
       continue;
     }
-    if (remaining > longest) {
+    const bool faster = worker.receiving && worker.age >= measureSeconds &&
+                        worker.speed > 0 && helperSpeed >= 1.5 * worker.speed;
+    const auto weight =
+        faster ? std::min(4.0, helperSpeed / worker.speed) : 1.0;
+    const auto score = static_cast<double>(remaining) * weight;
+    if (score > best) {
       victim = &worker;
-      longest = remaining;
+      best = score;
+      ratio = weight;
     }
   }
   if (!victim) {
@@ -156,7 +205,18 @@ std::optional<Range> SegmentPlanner::split(int id)
   }
   auto& target = *victim;
   const auto least = minSplitFor(expectedSpeed(target, typical));
-  auto cut = target.position + longest / 2 + longest % 2;
+  const auto left = target.end - target.position;
+  auto keep = left - left / 2;
+  if (ratio > 1) {
+    // Equalize finish times, allowing the original worker a head start.
+    const auto share =
+        (static_cast<double>(left) + ratio * startup_ * target.speed) /
+        (1 + ratio);
+    if (share < static_cast<double>(keep)) {
+      keep = std::max(least, static_cast<int64_t>(share));
+    }
+  }
+  auto cut = target.position + keep;
   if (cut - cut % alignment >= target.position + least) {
     cut -= cut % alignment;
   }
@@ -235,6 +295,7 @@ std::optional<Range> SegmentPlanner::race(int id)
   if (!slowest) {
     return std::nullopt;
   }
+  mayOverlap_ = true;
   const Range range{slowest->position, slowest->end};
   workers_[id] = Worker{range.first, range.second, range.second, false, 0};
   return range;
@@ -264,7 +325,7 @@ void SegmentPlanner::updateSpeed(int id, double bytesPerSecond, double seconds)
 bool SegmentPlanner::extend(int id, std::optional<int>& cancelled)
 {
   auto& worker = workers_.at(id);
-  if (worker.requestEnd <= worker.end ||
+  if (!dynamic_ || worker.requestEnd <= worker.end ||
       (length_ >= 0 && worker.end >= length_)) {
     return false;
   }
@@ -296,6 +357,11 @@ bool SegmentPlanner::extend(int id, std::optional<int>& cancelled)
 
 std::vector<int> SegmentPlanner::redundant() const
 {
+  // Normal assignments are disjoint. Avoid scanning all workers per chunk
+  // until a race, explicit placement or restore could have introduced overlap.
+  if (!mayOverlap_) {
+    return {};
+  }
   std::vector<int> result;
   for (const auto& [id, worker] : workers_) {
     if (worker.position < worker.end &&

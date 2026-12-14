@@ -36,6 +36,8 @@ public:
 
   // Also clamps workers placed before the length was known.
   void setLength(int64_t length);
+  // Bound the probe and subsequent requests to balanced initial parts.
+  void planInitial(int connections, bool dynamic);
   int64_t length() const { return length_; }
   const RangeSet& received() const { return received_; }
   void restore(const std::vector<Range>& ranges);
@@ -43,7 +45,7 @@ public:
 
   // Range for a new connection, or nothing when no work is worth starting.
   // The returned range is registered as worker `id`.
-  std::optional<Range> assign(int id);
+  std::optional<Range> assign(int id, double helperSpeed = 0);
   // Registers a worker for an explicit request (first request, resume).
   void place(int id, int64_t begin, int64_t requestEnd);
 
@@ -80,11 +82,14 @@ public:
 
 private:
   std::optional<Range> largestGap() const;
-  std::optional<Range> split(int id);
+  std::optional<Range> split(int id, double helperSpeed);
   std::optional<Range> race(int id);
   double typicalSpeed(int except = -1) const;
   int64_t minSplitFor(double speed) const;
 
+  std::vector<int64_t> partEnds_;
+  bool dynamic_ = true;
+  bool mayOverlap_ = false;
   int64_t minSplit_;
   int64_t length_ = -1;
   RangeSet received_;

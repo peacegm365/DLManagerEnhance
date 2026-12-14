@@ -12,6 +12,13 @@ void RangeSet::add(int64_t begin, int64_t end)
   }
   auto it = ranges_.upper_bound(begin);
   if (it != ranges_.begin() && std::prev(it)->second >= begin) {
+    // Most body chunks extend one range without reaching its neighbour.
+    // Keep the existing map node in that case.
+    if (it == ranges_.end() || it->first > end) {
+      auto& last = std::prev(it)->second;
+      last = std::max(last, end);
+      return;
+    }
     --it;
     begin = it->first;
   }

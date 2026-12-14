@@ -116,7 +116,7 @@ private:
     Done
   };
 
-  void launch();
+  void launch(double helperSpeed = 0);
   void restartWhenQuiet();
   // `avoid` is the address family of a slow copy of the same range.
   void startWorker(int id, size_t slot, size_t source, int64_t begin,

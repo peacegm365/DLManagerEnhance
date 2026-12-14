@@ -34,6 +34,7 @@ configuration file, where no shell expands it.
 | --- | --- | --- | --- |
 | `-s`, `--split` | VALUE | `16` | Connections used for one download. |
 | `-x`, `--max-connection-per-server` | VALUE | `16` | Connections to one host for one download. |
+| `--dynamic-split` | flag | `true` | Allow idle connections to split active ranges on single-source HTTP(S) downloads. |
 | `-k`, `--min-split-size` | SIZE | `1M` | Smallest range that is split for another connection. |
 | `-t`, `--timeout` | VALUE | `60` | Seconds without received data before a connection is retried. |
 | `--connect-timeout` | VALUE | `60` | Seconds allowed for connecting. |

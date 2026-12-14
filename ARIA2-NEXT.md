@@ -7,8 +7,16 @@ Without the native library, the module runs a reduced Kotlin port in the Xiaomi 
 `src/http/HttpTask.cc`. The transport is OkHttp, not libcurl or the
 upstream C++ executable. Original source: https://github.com/AnInsomniacy/aria2-next
 
-Both engines use the AB Download Manager scheduling rule: when a connection
-becomes free, split the largest eligible remaining range in half. The original
+For direct HTTP(S), both schedulers balance the first batch of ranges using
+the idea from [AB Download Manager's SplitToRange.kt](https://github.com/peacegm365/DLManagerEnhance/blob/56e5085/app/src/main/java/ir/amirab/downloader/utils/SplitToRange.kt).
+They retain the configured minimum when choosing the initial part count.
+With `dynamic-split` enabled, a free worker can split an active range after
+pending ranges have been assigned. If the completed request provided at least
+1.5 seconds of samples and was at least 1.5 times as fast, the scheduler
+weights the split by the measured speed ratio, capped at 4:1.
+Without a reliable sample the scheduler halves the largest eligible remainder.
+Disabling this option leaves parallel startup and retries available.
+Rebuild the JNI library with the matching option catalogue. The original
 response may extend past the new ownership boundary, but only bytes still owned
 by that worker are written. In the Kotlin fallback, the response is validated
 against the original request, then final publication requires contiguous
