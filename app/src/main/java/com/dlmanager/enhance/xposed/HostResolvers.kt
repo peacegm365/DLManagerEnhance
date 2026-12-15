@@ -334,13 +334,20 @@ object HostResolvers {
         it.name == name && it.parameterTypes.isEmpty()
     }?.apply { isAccessible = true }
 
-    /** 信息流/模块设置二级页 Fragment（126.07=J0.m / 126.03.24=I0.m）：三个 pref key 只在它内部 */
+    /** 从信息流 Activity 实际创建的设置页定位 Fragment，旧版再按偏好键查找。 */
     fun moduleSettingsFragment(cl: ClassLoader): Class<*>? = cached("moduleSettingsFragment") {
-        classOf(
+        val page = runCatching {
+            val activity = bridge?.getClassData("$UI_PKG.activity.InfoFlowSettingActivity")
+            val create = activity?.methods?.firstOrNull { it.name == "onCreate" }
+            create?.invokes?.filter { it.name == "<init>" }
+                ?.mapNotNull { load(it.declaredClassName, cl) }
+                ?.singleOrNull { onCreatePreferences(it) != null }
+        }.onFailure { Trace.log("infoflow fragment lookup FAIL: $it") }.getOrNull()
+        page ?: classOf(
             ClassMatcher.create().usingEqStrings(
                 listOf("pref_info_flow_show", "pref_info_flow_only_wifi_load", "pref_rank_show"),
             ),
-            cl, listOf("J0.m", "I0.m"),
+            cl, listOf("J0.m", "I0.m", "N0.m"),
             label = "moduleSettingsFragment",
         )
     }
@@ -365,22 +372,29 @@ object HostResolvers {
         Modifier.isStatic(it.modifiers) && it.parameterTypes.isEmpty() && it.returnType == cls
     }?.apply { isAccessible = true }
 
-    /**
-     * 读写某个存储 key 的全部方法（126.07 `F/e/V`，126.03.24 `I/e/b0` …）。
-     * 方法名随版本变，但 key 常量只出现在对应 getter/setter 体内 —— 按常量反查，
-     * 再按签名分成「getter」（无参返回 boolean）与「setter」（一个 boolean 参数）。
-     */
+    /** 只取信息流原页在配置单例中成对读写的布尔键。一个开关可以对应多个存储键。 */
+    fun infoFlowSwitchKeys(cls: Class<*>, cl: ClassLoader): Set<String> {
+        val page = moduleSettingsFragment(cl) ?: return emptySet()
+        val data = bridge?.getClassData(page) ?: return emptySet()
+        val calls = data.methods.flatMap { it.invokes }
+            .filter { it.declaredClassName == cls.name && !Modifier.isStatic(it.modifiers) }
+        val reads = calls.filter { it.descriptor.endsWith("()Z") }.flatMap { it.usingStrings }
+        val writes = calls.filter { it.descriptor.endsWith("(Z)V") }.flatMap { it.usingStrings }
+        return reads.intersect(writes.toSet())
+    }
+
+    /** 同一键可能有多处读取，按完整键名找到所有读写入口。 */
     fun infoFlowSwitches(cls: Class<*>, key: String, cl: ClassLoader): Pair<List<Method>, List<Method>> {
         val data = runCatching { bridge?.getClassData(cls) }.getOrNull()
-        val all = methodsIn(data, MethodMatcher.create().usingStrings(listOf(key)), cl, "switch:$key")
+        val all = methodsIn(data, MethodMatcher.create().usingEqStrings(key), cl, "switch:$key")
             .ifEmpty { fallbackSwitchMethods(cls, key) }
         val getters = all.filter {
             !Modifier.isStatic(it.modifiers) && it.parameterTypes.isEmpty() &&
                 it.returnType == Boolean::class.javaPrimitiveType
         }
         val setters = all.filter {
-            !Modifier.isStatic(it.modifiers) && it.parameterTypes.size == 1 &&
-                it.parameterTypes[0] == Boolean::class.javaPrimitiveType
+            !Modifier.isStatic(it.modifiers) && it.returnType == Void.TYPE &&
+                it.parameterTypes.singleOrNull() == Boolean::class.javaPrimitiveType
         }
         return getters to setters
     }

@@ -41,9 +41,6 @@ import kotlinx.coroutines.withContext
 object SettingsHooks {
     private const val KEY_INFO_FLOW = "pref_info_flow"
     private const val KEY_DOWNLOAD_PATH = "download_path"
-    private const val KEY_PREF_INFO_SHOW = "pref_info_flow_show"
-    private const val KEY_PREF_INFO_WIFI = "pref_info_flow_only_wifi_load"
-    private const val KEY_PREF_RANK = "pref_rank_show"
     /** 「使用迅雷下载引擎」开关的 key（原厂文案 xunlei_switch）；它就是引擎开关 */
     private const val KEY_ENGINE_ITEM = "xunlei_usage_permission"
     /** 旧版残留的「下载引擎智能切换」（存在就隐藏，避免重复） */
@@ -617,6 +614,40 @@ object SettingsHooks {
         }
     }
 
+    /** 只遍历信息流页的原生开关。保留宿主引用和原始存储值，复用第一组开关的容器。 */
+    private fun prepareModuleGroup(fragment: Any, cl: ClassLoader): Any? {
+        val screen = fragment.javaClass.methods.firstOrNull {
+            it.parameterCount == 0 && it.returnType.name == "androidx.preference.PreferenceScreen"
+        }?.invoke(fragment) ?: return null
+        val groupClass = Class.forName("androidx.preference.PreferenceGroup", false, cl)
+        val switchClass = Class.forName("androidx.preference.TwoStatePreference", false, cl)
+        val prefClass = HostResolvers.preferenceClass(cl)
+        val getKey = prefClass.getMethod("getKey")
+        val setVisible = prefClass.getMethod("setVisible", Boolean::class.javaPrimitiveType)
+        val setPersistent = prefClass.getMethod("setPersistent", Boolean::class.javaPrimitiveType)
+        val setChecked = switchClass.getMethod("setChecked", Boolean::class.javaPrimitiveType)
+        var parent: Any? = null
+        fun visit(group: Any) {
+            for (pref in childrenOf(group).filterNotNull()) {
+                if (groupClass.isInstance(pref)) {
+                    visit(pref)
+                    continue
+                }
+                if (!switchClass.isInstance(pref)) continue
+                val key = getKey.invoke(pref) as? String
+                if (key?.startsWith("pref_dlm_") == true) continue
+                if (parent == null) parent = group
+                runCatching {
+                    setVisible.invoke(pref, false)
+                    setPersistent.invoke(pref, false)
+                    setChecked.invoke(pref, false)
+                }.onFailure { Trace.log("disable infoflow switch $key FAIL", it) }
+            }
+        }
+        visit(screen)
+        return parent ?: screen
+    }
+
     private fun rebuildModuleSettings(fragment: Any?, cl: ClassLoader) {
         if (fragment == null) return
         val findPref = HostResolvers.findPreferenceMethod(cl) ?: run {
@@ -631,24 +662,7 @@ object SettingsHooks {
             .onFailure { Trace.log("rebuildModuleSettings: settings load FAIL: $it") }
             .getOrElse { Settings.Values() }
 
-        // 原信息流总开关条目：引擎开关已移到主设置页，这里隐藏避免重复
-        runCatching {
-            findPref.invoke(fragment, KEY_PREF_INFO_SHOW)?.let { p ->
-                p.javaClass.getMethod("setVisible", Boolean::class.javaPrimitiveType).invoke(p, false)
-            }
-        }.onFailure { Trace.log("hide info_show FAIL: $it") }
-
-        // 隐藏宿主原位的「仅 WiFi 加载 / 热榜」条目（内容已被模块取代）
-        for (k in listOf(KEY_PREF_INFO_WIFI, KEY_PREF_RANK)) {
-            runCatching {
-                findPref.invoke(fragment, k)?.let { p ->
-                    p.javaClass.getMethod("setVisible", Boolean::class.javaPrimitiveType).invoke(p, false)
-                }
-            }
-        }
-
-        val anchor = findPref.invoke(fragment, KEY_PREF_INFO_SHOW) ?: return
-        val parent = anchor.javaClass.getMethod("getParent").invoke(anchor) ?: return
+        val parent = prepareModuleGroup(fragment, cl) ?: return
         if (page == null) {
             addSettingsEntry(fragment, cl, findPref, parent, "general", "通用设置", 0)
             Options.Group.entries.forEachIndexed { index, group ->
@@ -734,7 +748,7 @@ object SettingsHooks {
     /** 按选项表生成单个条目（开关 / 数值 / 大小 / 文本自动分派） */
     private fun addOption(
         fragment: Any, cl: ClassLoader,
-        option: Options.Option, v: Settings.Values, container: Any?,
+        option: Options.Option, v: Settings.Values, container: Any,
     ) {
         val current = v.get(option.name)
         when (option.type) {
@@ -1057,14 +1071,11 @@ object SettingsHooks {
         title: String,
         summary: String,
         current: Boolean,
-        container: Any? = null,
+        parent: Any,
         onToggle: (Boolean) -> Unit,
     ) {
         runCatching {
             val findPref = HostResolvers.findPreferenceMethod(cl) ?: return@runCatching
-            val anchor = findPref.invoke(fragment, KEY_PREF_INFO_SHOW) ?: return@runCatching
-            val hostParent = anchor.javaClass.getMethod("getParent").invoke(anchor) ?: return@runCatching
-            val parent = container ?: hostParent
             val cbCls = Class.forName("androidx.preference.CheckBoxPreference", false, cl)
 
             // 幂等：复用已有条目时，文案/状态/监听器全部重绑（只刷新文案会让点击失效）
@@ -1074,7 +1085,7 @@ object SettingsHooks {
                 return@runCatching
             }
 
-            val ctx = anchor.javaClass.getMethod("getContext").invoke(anchor)
+            val ctx = parent.javaClass.getMethod("getContext").invoke(parent)
             val cb = newPreferenceInstance(cbCls, ctx) ?: run {
                 Trace.log("addCheckBox: no usable constructor for ${cbCls.name}")
                 return@runCatching
@@ -1258,25 +1269,34 @@ object SettingsHooks {
             Trace.log("infoflow kill: config singleton not resolved")
             return
         }
+        // 启动时就从原页面解析，用户无需先进入模块设置。旧版已知的键保留作兜底。
+        val detected = runCatching { HostResolvers.infoFlowSwitchKeys(dCls, cl) }
+            .onFailure { Trace.log("infoflow switch lookup FAIL", it) }
+            .getOrDefault(emptySet())
+        val keys = detected + listOf(
+            "info_flow_show", "key_rank_show", "info_flow_only_load_wifi_new", "Banner_show", "key_minigame_show",
+        )
         val hooked = HashSet<Method>()
-        for (key in listOf(
-            "info_flow_show", "key_rank_show", "info_flow_only_load_wifi_new", "Banner_show",
-            "key_minigame_show", // 126.10 首页和下载中的小游戏推荐
-        )) {
+        for (key in keys) {
             val (getters, setters) = HostResolvers.infoFlowSwitches(dCls, key, cl)
-            for (m in getters.filter { hooked.add(it) }) {
+            for (m in getters) {
+                if (m in hooked) continue
                 runCatching {
                     api.hook(m).intercept { false }
+                    hooked.add(m)
                     Trace.log("infoflow getter forced false: ${dCls.name}.${m.name}()")
                 }.onFailure { Trace.log("infoflow getter hook FAIL ${dCls.name}.${m.name}: $it") }
             }
-            for (m in setters.filter { hooked.add(it) }) {
+            for (m in setters) {
+                if (m in hooked) continue
                 runCatching {
                     api.hook(m).intercept { null }
+                    hooked.add(m)
                     Trace.log("infoflow setter blocked: ${dCls.name}.${m.name}(Z)")
                 }.onFailure { Trace.log("infoflow setter hook FAIL ${dCls.name}.${m.name}: $it") }
             }
         }
+        android.util.Log.i("DLM-DexKit", "infoflow detected=${detected.size} hooked=${hooked.size}")
         // 复用宿主同一个入口控制底栏、热榜页和横滑；关闭时三者一起关闭。
         runCatching {
             val i = HostResolvers.bottomBarGate(cl) ?: return@runCatching
