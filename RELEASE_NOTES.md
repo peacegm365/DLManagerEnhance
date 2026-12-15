@@ -1,3 +1,3 @@
-## DLManagerEnhance 2.0.5 · Aria2 Next
+## DLManagerEnhance 2.0.6 · Aria2 Next
 
-优化下载速度
+隐藏新版“小米下载管理”的毒瘤广告

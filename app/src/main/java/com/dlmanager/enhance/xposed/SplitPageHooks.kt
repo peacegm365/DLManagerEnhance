@@ -19,7 +19,7 @@ import java.util.ArrayList
  *   （`androidx.appcompat.app.a$d.setText(I)`，两版同名）：页签改名 + 换图标。
  * - ViewPager 读取位置 1 时返回原生已下载列表，保留宿主热榜占位供关闭分页时移除。
  * - 完成记录在宿主预览阶段展开，列表提交时按 `dl_tab` 分区，不修改共享源列表。
- * - 隐藏空态热榜入口；单页模式保留宿主「查看更多」。
+ * - 隐藏空态热榜入口，单页和双页都直接展示全部已下载记录。
  *
  * 资源 ID 两版差异极大（`action_page_4` 0x7f0a005a→0x7f0a0052、`more_button` 0x7f0a0291→0x7f0a0255、
  * `download_in_process` 0x7f1200f9→0x7f1200f6 …），一律按资源名解析。
@@ -337,38 +337,36 @@ object SplitPageHooks {
         val list = HostResolvers.homeListFragment(cl) ?: return
         val int = Int::class.javaPrimitiveType!!
         when (list.name) {
-            "J0.q" -> {
-                // HomeViewModel.l 折叠完成记录；w 是宿主生成完整任务卡的转换器。
+            "J0.q", "N0.q" -> {
+                // HomeViewModel.l 把后续记录折成「查看更多」，直接复用宿主的完整列表转换。
+                val is12610 = list.name == "N0.q"
                 val vm = Class.forName("${ModuleRuntime.UI_PKG}.viewmodel.x", false, cl)
                 val params = arrayOf(List::class.java, Application::class.java)
                 val preview = vm.getDeclaredMethod("l", *params)
-                val full = vm.getDeclaredMethod("w", *params).apply { isAccessible = true }
+                val full = vm.getDeclaredMethod(if (is12610) "y" else "w", *params).apply { isAccessible = true }
                 api.hook(preview).intercept { chain ->
                     val raw = chain.getArg(0) as? List<*>
-                    if (!splitEnabled() || raw.isNullOrEmpty()) return@intercept chain.proceed()
+                    if (raw.isNullOrEmpty()) return@intercept chain.proceed()
                     runCatching { full.invoke(chain.getThisObject(), raw, chain.getArg(1)) }
                         .onFailure { Trace.log("completed history expand FAIL: $it") }
                         .getOrElse { chain.proceed() }
                 }
+                // 浏览器样式每次只转换前 4 条。分批用原方法生成卡片，保留宿主设置的来源等字段。
                 val browserPreview = vm.getDeclaredMethod("m", List::class.java, int, Map::class.java, Map::class.java)
-                val convert = Class.forName("n0.e", false, cl).declaredMethods.single {
-                    it.name == "i" && it.parameterTypes.contentEquals(arrayOf(
-                        Class.forName("F0.g", false, cl), int, Boolean::class.javaPrimitiveType,
-                        Map::class.java, Map::class.java,
-                    ))
-                }
-                val typeField = requireNotNull(convert.returnType.superclass).getDeclaredField("a").apply { isAccessible = true }
-                val indexField = convert.returnType.getDeclaredField("S").apply { isAccessible = true }
+                val render = api.getInvoker(browserPreview).setType(XposedInterface.Invoker.Type.ORIGIN)
                 api.hook(browserPreview).intercept { chain ->
-                    val raw = chain.getArg(0) as? List<*>
-                    if (!splitEnabled() || chain.getArg(1) != 4 || raw == null) return@intercept chain.proceed()
+                    val raw = chain.getArg(0) as? List<*> ?: return@intercept chain.proceed()
+                    if (chain.getArg(1) != 4 || raw.size <= 4) return@intercept chain.proceed()
                     runCatching {
-                        raw.mapIndexedTo(ArrayList(raw.size)) { index, task ->
-                            convert.invoke(null, task, 4, true, chain.getArg(3), chain.getArg(2)).also {
-                                typeField.setInt(it, 4)
-                                indexField.setInt(it, index)
-                            }
+                        val cards = ArrayList<Any?>(raw.size)
+                        for (start in raw.indices step 4) {
+                            val batch = raw.subList(start, minOf(start + 4, raw.size))
+                            val rows = render.invoke(chain.getThisObject(), batch, 4, chain.getArg(2), chain.getArg(3)) as List<*>
+                            cards.addAll(rows)
                         }
+                        val index = requireNotNull(cards.first()).field(if (is12610) "V" else "S") ?: error("missing card index")
+                        for (i in 4 until cards.size) index.setInt(cards[i], i)
+                        cards
                     }.onFailure { Trace.log("browser completed history expand FAIL: $it") }
                         .getOrElse { chain.proceed() }
                 }
@@ -382,7 +380,7 @@ object SplitPageHooks {
                 val context = HostResolvers.fieldByType(repo, "android.content.Context") ?: return
                 api.hook(preview).intercept { chain ->
                     val count = chain.getArg(0) as Int
-                    if (!splitEnabled() || count <= 0) return@intercept chain.proceed()
+                    if (count <= 0) return@intercept chain.proceed()
                     runCatching {
                         val target = chain.getThisObject()
                         val cursor = query.invoke(null, context.get(target), Int.MAX_VALUE) as? Cursor
@@ -434,23 +432,29 @@ object SplitPageHooks {
                     it.parameterTypes.take(7) == m.parameterTypes.toList() &&
                     it.parameterTypes.last() == Boolean::class.javaPrimitiveType
             }
-            // 浏览器样式的入口会再截成 4 条；分离模式直接提交完整记录。
+            // 浏览器样式会再次截取每组前 4 条。已下载始终走完整提交，下载中保留原行为。
             val submit = full?.let { api.getInvoker(it).setType(XposedInterface.Invoker.Type.ORIGIN) }
             val differ = if (submit != null) HostResolvers.fieldByType(m.declaringClass, "androidx.recyclerview.widget.d") else null
             api.hook(m).intercept { chain ->
-                if (!splitEnabled() || !listCls.isInstance(chain.getArg(0))) return@intercept chain.proceed()
+                if (!listCls.isInstance(chain.getArg(0))) return@intercept chain.proceed()
                 val args = chain.getArgs().toMutableList()
-                val tab = tabOf(args[0])
                 val first = args[1] as? List<*> ?: return@intercept chain.proceed()
                 val second = args[2] as? List<*> ?: return@intercept chain.proceed()
-                val keepDownloading = tab == 0
-                val filtered = ArrayList(trimSection(if (keepDownloading) first else second, sectionTitles(cl)))
-                args[1] = if (keepDownloading) filtered else ArrayList<Any?>()
-                args[2] = if (keepDownloading) ArrayList<Any?>() else filtered
-                if (sectionLogged.compareAndSet(false, true)) {
-                    Trace.log("section filter applied: tab=$tab kept=${filtered.size} first=${first.size} second=${second.size}")
+                if (splitEnabled()) {
+                    val tab = tabOf(args[0])
+                    val keepDownloading = tab == 0
+                    val filtered = ArrayList(trimSection(if (keepDownloading) first else second, sectionTitles(cl)))
+                    args[1] = if (keepDownloading) filtered else ArrayList<Any?>()
+                    args[2] = if (keepDownloading) ArrayList<Any?>() else filtered
+                    if (sectionLogged.compareAndSet(false, true)) {
+                        Trace.log("section filter applied: tab=$tab kept=${filtered.size} first=${first.size} second=${second.size}")
+                    }
+                    if (keepDownloading || submit == null) return@intercept chain.proceed(args.toTypedArray())
+                } else {
+                    // 合并页保留两个分区和标题，只绕过已下载分区的截断。
+                    if (submit == null || second.size <= 4) return@intercept chain.proceed()
+                    if (first.size > 4) args[1] = first.subList(0, 4)
                 }
-                if (keepDownloading || submit == null) return@intercept chain.proceed(args.toTypedArray())
                 differ?.set(chain.getThisObject(), null)
                 submit.invoke(chain.getThisObject(), *(args + true).toTypedArray())
             }
@@ -459,6 +463,7 @@ object SplitPageHooks {
         val layoutEvent = Class.forName("${ModuleRuntime.UI_PKG}.event.InfoFlowSettingEvent", false, cl)
         val changed = listCls.getDeclaredMethod("onEventMainThread", layoutEvent)
         val resubmit = when (listCls.name) {
+            "N0.q" -> "f1"
             "J0.q" -> "X0"
             "I0.o" -> "T0"
             else -> return

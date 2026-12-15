@@ -1261,6 +1261,7 @@ object SettingsHooks {
         val hooked = HashSet<Method>()
         for (key in listOf(
             "info_flow_show", "key_rank_show", "info_flow_only_load_wifi_new", "Banner_show",
+            "key_minigame_show", // 126.10 首页和下载中的小游戏推荐
         )) {
             val (getters, setters) = HostResolvers.infoFlowSwitches(dCls, key, cl)
             for (m in getters.filter { hooked.add(it) }) {
