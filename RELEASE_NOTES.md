@@ -1,3 +1,4 @@
-## DLManagerEnhance 2.0.7 · Aria2 Next
+## DLManagerEnhance 2.0.8 · Aria2 Next
 
-修复一些问题
+- 下载中和已下载列表的任务文件名最多显示三行，超出部分省略。
+- 下载完成前校验 ZIP 目录及文件条目的大小和 CRC；损坏时自动重试一次，避免不完整压缩包被报告为完成。
