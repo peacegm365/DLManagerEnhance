@@ -111,6 +111,7 @@ class ModuleEntry : XposedModule() {
                 install("TaskDetailHooks") { TaskDetailHooks.install(this, cl) }
                 install("NewDownloadHooks") { NewDownloadHooks.install(this, cl) }
                 install("LocalNameHooks") { LocalNameHooks.install(this, cl) }
+                install("TaskTitleHooks") { TaskTitleHooks.install(this, cl) }
                 install("BtEnqueueDiag") { BtEnqueueDiag.install(this, cl) }
                 install("DetailTabHooks") { DetailTabHooks.install(this, cl) }
             }
