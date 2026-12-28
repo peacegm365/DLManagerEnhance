@@ -678,15 +678,6 @@ object SettingsHooks {
             return
         }
 
-        val lineValues = Array(5) { (it + 1).toString() }
-        bindNativeDropDown(
-            fragment, cl, keyOf(Settings.KEY_MULTILINE_TITLES), "文件名显示行数",
-            Array(lineValues.size) { "${lineValues[it]} 行" }, lineValues,
-            v.multilineTaskTitleLines.toString(), container = parent,
-        ) { picked ->
-            Settings.update { it[Settings.KEY_MULTILINE_TITLES] = picked }
-            TaskTitleHooks.updateLines(picked.toInt())
-        }
         addCheckBox(
             fragment, cl, KEY_SPLIT_PAGES, "下载中与已下载分为两页",
             "关闭后合并为一页，并隐藏底部栏", v.splitPages, parent,
@@ -697,6 +688,15 @@ object SettingsHooks {
                 Class.forName("${ModuleRuntime.UI_PKG}.event.InfoFlowSettingEvent", false, cl)
                     .getMethod("postEvent").invoke(null)
             }.onFailure { Trace.log("split pages update FAIL: $it") }
+        }
+        val lineValues = Array(5) { (it + 1).toString() }
+        bindNativeDropDown(
+            fragment, cl, keyOf(Settings.KEY_MULTILINE_TITLES), "文件名显示行数",
+            Array(lineValues.size) { "${lineValues[it]} 行" }, lineValues,
+            v.multilineTaskTitleLines.toString(), container = parent,
+        ) { picked ->
+            Settings.update { it[Settings.KEY_MULTILINE_TITLES] = picked }
+            TaskTitleHooks.updateLines(picked.toInt())
         }
         addCheckBox(
             fragment, cl, "pref_dlm_block_update_reminder", "屏蔽自带更新提醒",
@@ -1129,7 +1129,6 @@ object SettingsHooks {
             }
             val changeCls = HostResolvers.changeListenerClass(cl)
             val change = Proxy.newProxyInstance(cl, arrayOf(changeCls)) { _, method, args ->
-        container: Any? = null,
                 if (method.returnType == Boolean::class.javaPrimitiveType && args != null && args.size == 2) {
                     val b = args[1] as? Boolean ?: false
                     runCatching { onToggle(b) }
@@ -1154,6 +1153,7 @@ object SettingsHooks {
         entries: Array<String>,
         values: Array<String>,
         currentValue: String,
+        container: Any? = null,
         onPick: (String) -> Unit,
     ) {
         runCatching {
