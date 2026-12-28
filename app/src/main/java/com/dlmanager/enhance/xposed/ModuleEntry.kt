@@ -107,6 +107,7 @@ class ModuleEntry : XposedModule() {
             ModuleRuntime.UI_PKG -> {
                 HostResolvers.init(apkPaths)
                 install("SettingsHooks") { SettingsHooks.install(this, cl) }
+                install("UpdateReminderHooks") { UpdateReminderHooks.install(this, cl) }
                 install("SplitPageHooks") { SplitPageHooks.install(this, cl) }
                 install("TaskDetailHooks") { TaskDetailHooks.install(this, cl) }
                 install("NewDownloadHooks") { NewDownloadHooks.install(this, cl) }

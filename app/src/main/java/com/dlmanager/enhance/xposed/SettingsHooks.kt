@@ -690,6 +690,13 @@ object SettingsHooks {
             }.onFailure { Trace.log("split pages update FAIL: $it") }
         }
         addCheckBox(
+            fragment, cl, "pref_dlm_block_update_reminder", "屏蔽自带更新提醒",
+            "不再弹出下载管理自带的发现新版本提示", v.blockUpdateReminder, parent,
+        ) { on ->
+            runCatching { Settings.update { it.blockUpdateReminder = on } }
+                .onFailure { Trace.log("block update reminder update FAIL: $it") }
+        }
+        addCheckBox(
             fragment, cl, keyOf("debug-log"), "调试日志",
             "写入下载目录下的 dlmanager_enhance.log", v.debugLog, parent,
         ) { on ->

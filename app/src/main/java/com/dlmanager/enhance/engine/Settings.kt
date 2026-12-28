@@ -76,6 +76,11 @@ object Settings {
             get() = get(KEY_SPLIT_PAGES).toBooleanStrictOrNull() ?: true
             set(value) { map[KEY_SPLIT_PAGES] = value.toString() }
 
+        /** 是否屏蔽下载管理自带的版本更新提醒（默认屏蔽） */
+        var blockUpdateReminder: Boolean
+            get() = get(KEY_BLOCK_UPDATE).toBooleanStrictOrNull() ?: true
+            set(value) { map[KEY_BLOCK_UPDATE] = value.toString() }
+
         var debugLog: Boolean
             get() = bool("debug-log")
             set(value) { map["debug-log"] = value.toString() }
@@ -88,6 +93,7 @@ object Settings {
     /** 模块私有选项（不写进 aria2 参数表） */
     const val KEY_ENABLED = "engine-enabled"
     const val KEY_SPLIT_PAGES = "split-pages"
+    const val KEY_BLOCK_UPDATE = "block-update-reminder"
 
     fun parseSize(raw: String?): Long {
         val text = raw?.trim()?.uppercase()?.takeIf { it.isNotEmpty() } ?: return 0L
