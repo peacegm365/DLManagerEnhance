@@ -233,7 +233,7 @@ object SettingsHooks {
         // ② 原「使用迅雷下载引擎」开关 → 「下载引擎选择」下拉
         runCatching {
             val current = if (Settings.load().enabled) VALUE_ENGINE else VALUE_THUNDER
-            replaceWithNativeEngineDropDown(
+            bindNativeDropDown(
                 fragment, cl, KEY_ENGINE_ITEM,
                 "下载引擎选择",
                 ENGINE_ENTRIES, ENGINE_VALUES, current,
@@ -678,6 +678,15 @@ object SettingsHooks {
             return
         }
 
+        val lineValues = Array(5) { (it + 1).toString() }
+        bindNativeDropDown(
+            fragment, cl, keyOf(Settings.KEY_MULTILINE_TITLES), "文件名显示行数",
+            Array(lineValues.size) { "${lineValues[it]} 行" }, lineValues,
+            v.multilineTaskTitleLines.toString(), container = parent,
+        ) { picked ->
+            Settings.update { it[Settings.KEY_MULTILINE_TITLES] = picked }
+            TaskTitleHooks.updateLines(picked.toInt())
+        }
         addCheckBox(
             fragment, cl, KEY_SPLIT_PAGES, "下载中与已下载分为两页",
             "关闭后合并为一页，并隐藏底部栏", v.splitPages, parent,
@@ -1120,6 +1129,7 @@ object SettingsHooks {
             }
             val changeCls = HostResolvers.changeListenerClass(cl)
             val change = Proxy.newProxyInstance(cl, arrayOf(changeCls)) { _, method, args ->
+        container: Any? = null,
                 if (method.returnType == Boolean::class.javaPrimitiveType && args != null && args.size == 2) {
                     val b = args[1] as? Boolean ?: false
                     runCatching { onToggle(b) }
@@ -1131,14 +1141,12 @@ object SettingsHooks {
         }.onFailure { Trace.log("refreshCheckBox FAIL [$title]: $it") }
     }
 
-    // ---- 引擎选择：用宿主「数据网络下载限制」同款控件 xunleix.preference.DropDownPreference ----
-
     /**
-     * 用原厂同款 `xunleix.preference.DropDownPreference` 替换指定条目。
+     * 使用宿主 DropDownPreference 替换已有条目，或在指定分组中新增。
      * entries/values/value 三个 setter 的名字随版本漂移（126.07 `p/q/r`，126.03.24 `q/r/s`），
      * 全部由 {@link HostResolvers.dropdownSetters} / {@link HostResolvers.dropdownValueSetter} 解析。
      */
-    private fun replaceWithNativeEngineDropDown(
+    private fun bindNativeDropDown(
         fragment: Any,
         cl: ClassLoader,
         key: String,
@@ -1150,17 +1158,17 @@ object SettingsHooks {
     ) {
         runCatching {
             val findPref = HostResolvers.findPreferenceMethod(cl) ?: return@runCatching
-            val old = findPref.invoke(fragment, key) ?: return@runCatching
+            val old = findPref.invoke(fragment, key)
             val dropdownCls = Class.forName("xunleix.preference.DropDownPreference", false, cl)
             val valueSetter = HostResolvers.dropdownValueSetter(dropdownCls)
             if (dropdownCls.isInstance(old)) {
                 valueSetter?.invoke(old, currentValue)
                 return@runCatching
             }
-            val parent = old.javaClass.getMethod("getParent").invoke(old) ?: return@runCatching
-            val ctx = old.javaClass.getMethod("getContext").invoke(old) as Context
+            val parent = container ?: old?.javaClass?.getMethod("getParent")?.invoke(old) ?: return@runCatching
+            val ctx = parent.javaClass.getMethod("getContext").invoke(parent) as Context
             val widget = ctx.resources.getIdentifier("miuix_preference_widget_spinner", "layout", ctx.packageName)
-            if (widget == 0) Trace.log("native engine dropdown: spinner widget layout not found (fallback widget)")
+            if (widget == 0) Trace.log("native dropdown [$key]: spinner widget layout not found (fallback widget)")
             val dd = dropdownCls.getConstructor(Context::class.java).newInstance(ctx)
             if (widget != 0) {
                 dd.javaClass.getMethod("setWidgetLayoutResource", Int::class.javaPrimitiveType)
@@ -1169,11 +1177,13 @@ object SettingsHooks {
             dd.javaClass.getMethod("setPersistent", Boolean::class.javaPrimitiveType).invoke(dd, false)
             dd.javaClass.getMethod("setTitle", CharSequence::class.java).invoke(dd, title)
             dd.javaClass.getMethod("setKey", String::class.java).invoke(dd, key)
-            val order = old.javaClass.getMethod("getOrder").invoke(old) as Int
-            dd.javaClass.getMethod("setOrder", Int::class.javaPrimitiveType).invoke(dd, order)
+            if (old != null) {
+                val order = old.javaClass.getMethod("getOrder").invoke(old) as Int
+                dd.javaClass.getMethod("setOrder", Int::class.javaPrimitiveType).invoke(dd, order)
+            }
             val (entriesSetter, valuesSetter) = HostResolvers.dropdownSetters(dropdownCls)
-            entriesSetter?.invoke(dd, entries as Array<CharSequence>)
-            valuesSetter?.invoke(dd, values as Array<CharSequence>)
+            entriesSetter?.invoke(dd, entries as Any)
+            valuesSetter?.invoke(dd, values as Any)
             valueSetter?.invoke(dd, currentValue)
 
             val changeCls = HostResolvers.changeListenerClass(cl)
@@ -1190,12 +1200,17 @@ object SettingsHooks {
             // 避免同 key 冲突；添加失败时恢复原条目。
             val add = HostResolvers.preferenceGroupAdd(parent.javaClass)
             if (add == null) {
-                Trace.log("native engine dropdown: add method not resolved")
+                Trace.log("native dropdown [$key]: add method not resolved")
+                return@runCatching
+            }
+            if (old == null) {
+                add.invoke(parent, dd)
+                Trace.log("native dropdown installed [$key]")
                 return@runCatching
             }
             // removePreference / addPreference 同签名，必须逐个试并核对条目真的被移出
             val removers = HostResolvers.preferenceGroupRemovers(parent.javaClass)
-            if (removers.isEmpty()) Trace.log("native engine dropdown: remove method not resolved")
+            if (removers.isEmpty()) Trace.log("native dropdown [$key]: remove method not resolved")
             for (m in removers) {
                 runCatching { m.invoke(parent, old) }
                 if (childrenOf(parent).none { it === old }) break
@@ -1204,8 +1219,8 @@ object SettingsHooks {
                 // 兜底：仍留在 group 里就隐藏，避免与下拉重复显示
                 runCatching {
                     old.javaClass.getMethod("setVisible", Boolean::class.javaPrimitiveType).invoke(old, false)
-                    Trace.log("native engine dropdown: old switch hidden (remove failed)")
-                }.onFailure { Trace.log("native engine dropdown: hide old switch FAIL", it) }
+                    Trace.log("native dropdown [$key]: old switch hidden (remove failed)")
+                }.onFailure { Trace.log("native dropdown [$key]: hide old switch FAIL", it) }
             }
             try {
                 add.invoke(parent, dd)
@@ -1214,7 +1229,7 @@ object SettingsHooks {
                 throw error
             }
             Trace.log("native engine dropdown installed (entries=${entriesSetter?.name} values=${valuesSetter?.name} value=${valueSetter?.name})")
-        }.onFailure { Trace.log("native engine dropdown failed", it) }
+        }.onFailure { Trace.log("native dropdown failed [$key]", it) }
     }
 
     // ------------------------------------------------------------------

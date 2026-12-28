@@ -76,6 +76,11 @@ object Settings {
             get() = get(KEY_SPLIT_PAGES).toBooleanStrictOrNull() ?: true
             set(value) { map[KEY_SPLIT_PAGES] = value.toString() }
 
+        /** 文件名在下载列表中的最大显示行数（1–5，默认三行） */
+        val multilineTaskTitleLines: Int
+            get() = get(KEY_MULTILINE_TITLES).toIntOrNull()?.coerceIn(1, 5)
+                ?: if (get(KEY_MULTILINE_TITLES).toBooleanStrictOrNull() == false) 1 else 3
+
         /** 是否屏蔽下载管理自带的版本更新提醒（默认屏蔽） */
         var blockUpdateReminder: Boolean
             get() = get(KEY_BLOCK_UPDATE).toBooleanStrictOrNull() ?: true
@@ -93,6 +98,7 @@ object Settings {
     /** 模块私有选项（不写进 aria2 参数表） */
     const val KEY_ENABLED = "engine-enabled"
     const val KEY_SPLIT_PAGES = "split-pages"
+    const val KEY_MULTILINE_TITLES = "multiline-task-titles"
     const val KEY_BLOCK_UPDATE = "block-update-reminder"
 
     fun parseSize(raw: String?): Long {
